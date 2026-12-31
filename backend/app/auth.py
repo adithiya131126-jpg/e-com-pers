@@ -114,8 +114,8 @@ class AuthService:
         normalized_email = email.strip().casefold()
         users = self.store.read_collection("users")
         user = next((row for row in users if row.get("email", "").casefold() == normalized_email), None)
-        if not user or user.get("role") != "admin":
-            raise AuthError("Admin account not found. Run backend/reset_admin.py to create it.")
+        if not user or user.get("role") not in {"admin", "owner"}:
+            raise AuthError("Workspace owner account not found. Register a business workspace first.")
         if not user.get("password_hash"):
             raise AuthError("Admin password is not configured. Run backend/reset_admin.py to set it.")
         try:
@@ -132,6 +132,8 @@ class AuthService:
         token = jwt.encode({
             "sub": user["id"],
             "role": user["role"],
+            "tenant_id": user.get("tenant_id"),
+            "token_version": int(user.get("token_version", 0)),
             "iat": now,
             "exp": now + timedelta(minutes=self.token_minutes),
             "iss": "streetlane",
@@ -140,7 +142,7 @@ class AuthService:
             "access_token": token,
             "token_type": "bearer",
             "expires_in": self.token_minutes * 60,
-            "user": {"id": user["id"], "email": user["email"], "name": user.get("name", ""), "role": user["role"]},
+            "user": {"id": user["id"], "email": user["email"], "name": user.get("name", ""), "role": user["role"], "tenant_id": user.get("tenant_id"), "email_verified": user.get("email_verified", True)},
         }
 
     def authenticate_token(self, token: str) -> dict:
@@ -150,6 +152,36 @@ class AuthService:
         except jwt.PyJWTError:
             raise AuthError("Authentication token is invalid or expired.") from None
         user = next((row for row in self.store.read_collection("users") if row.get("id") == claims.get("sub")), None)
-        if not user or user.get("role") != claims.get("role"):
+        if not user or user.get("role") != claims.get("role") or int(user.get("token_version", 0)) != int(claims.get("token_version", 0)):
             raise AuthError("Account is not authorized for this request.")
-        return {"id": user["id"], "email": user["email"], "name": user.get("name", ""), "role": user["role"]}
+        return {"id": user["id"], "email": user["email"], "name": user.get("name", ""), "role": user["role"], "tenant_id": user.get("tenant_id"), "email_verified": user.get("email_verified", True)}
+
+    def register_tenant(self, email: str, password: str, name: str, business_name: str) -> dict:
+        """Create a tenant workspace and its first owner account."""
+        self._require_secret()
+        normalized_email = email.strip().casefold()
+        if not EMAIL_PATTERN.fullmatch(normalized_email) or len(normalized_email) > 320:
+            raise AuthError("Enter a valid email address.")
+        if len(password) < 12 or len(password) > 256:
+            raise AuthError("Password must contain between 12 and 256 characters.")
+        if not name.strip() or len(name.strip()) > 160:
+            raise AuthError("Enter a name up to 160 characters.")
+        if not business_name.strip() or len(business_name.strip()) > 160:
+            raise AuthError("Enter a business name up to 160 characters.")
+        users = self.store.read_collection("users")
+        if any(user.get("email", "").casefold() == normalized_email for user in users):
+            raise AuthError("An account with this email already exists.")
+        tenant_id = f"tenant-{uuid4().hex}"
+        tenant = {"id": tenant_id, "name": business_name.strip(), "created_at": datetime.now(timezone.utc).isoformat(), "status": "active"}
+        tenants = self.store.read_collection("tenants")
+        tenants.append(tenant)
+        self.store.write_collection("tenants", tenants)
+        user = {
+            "id": f"owner-{uuid4().hex}", "tenant_id": tenant_id,
+            "email": normalized_email, "name": name.strip(),
+            "password_hash": password_hasher.hash(password), "role": "owner",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        users.append(user)
+        self.store.write_collection("users", users)
+        return self._authenticated_response(user)

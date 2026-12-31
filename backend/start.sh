@@ -8,4 +8,4 @@ if [ $? -ne 0 ]; then
   exit 1
 fi
 echo "Migrations applied successfully. Starting Uvicorn..."
-exec uvicorn app.main:app --host 0.0.0.0 --port "$PORT" --proxy-headers --forwarded-allow-ips=*
+exec uvicorn app.main:app --host 0.0.0.0 --port "$PORT" --proxy-headers --forwarded-allow-ips=* --no-access-log

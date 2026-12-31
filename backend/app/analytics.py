@@ -44,7 +44,46 @@ def build_rfm(customers: list[dict], events: list[dict], products: list[dict]) -
             "monetary": round(monetary, 2),
         })
 
-    return add_segments(rows)
+    segmented = add_segments(rows)
+    purchased_values = sorted(row["monetary"] for row in segmented if row["frequency"] > 0)
+    vip_threshold = purchased_values[min(len(purchased_values) - 1, math.ceil(len(purchased_values) * 0.9) - 1)] if len(purchased_values) >= 5 else None
+    customers_by_id = {str(customer.get("id")): customer for customer in customers}
+    for row in segmented:
+        customer = customers_by_id.get(str(row["customer_id"]), {})
+        frequency = row["frequency"]
+        recency = row["recency_days"]
+        if frequency == 0:
+            created = customer.get("created_at")
+            try:
+                created_at = datetime.fromisoformat(str(created).replace("Z", "+00:00")) if created else None
+                if created_at and created_at.tzinfo is None:
+                    created_at = created_at.replace(tzinfo=timezone.utc)
+            except ValueError:
+                created_at = None
+            age_days = max(0, (now - created_at).days) if created_at else 0
+            lifecycle = "New customers" if age_days <= 30 else "Inactive customers"
+        elif recency > 180:
+            lifecycle = "Inactive customers"
+        elif recency > 60:
+            lifecycle = "At-risk customers"
+        elif vip_threshold is not None and frequency >= 5 and row["monetary"] >= vip_threshold:
+            lifecycle = "VIP customers"
+        elif frequency >= 3:
+            lifecycle = "Loyal customers"
+        elif frequency >= 2:
+            lifecycle = "Returning customers"
+        else:
+            lifecycle = "New customers"
+        row["lifecycle_segment"] = lifecycle
+        row["estimated_clv_12m"] = None
+        row["clv_estimate_method"] = None
+        purchases = purchases_by_customer.get(str(row["customer_id"]), [])
+        if frequency >= 3 and len(purchases) >= 3:
+            span_days = max(1, (max(p["purchased_at"] for p in purchases) - min(p["purchased_at"] for p in purchases)).days)
+            if span_days >= 90:
+                row["estimated_clv_12m"] = round(row["monetary"] * 365 / span_days, 2)
+                row["clv_estimate_method"] = "Annualized observed purchase value over a 12-month horizon"
+    return segmented
 
 
 def add_segments(rfm_rows: list[dict]) -> list[dict]:
@@ -214,4 +253,125 @@ def dashboard_summary(customers: list[dict], products: list[dict], events: list[
         "segments": [{"name": name, "customers": count} for name, count in segment_counts.items()],
         "rfm": rfm_rows,
         "behavioral_funnel": behavioral_funnel,
+    }
+
+
+def overview_summary(customers: list[dict], products: list[dict], orders: list[dict], events: list[dict]) -> dict:
+    """Return only current-data counts and order revenue for the platform overview."""
+    rfm_rows = build_rfm(customers, events, products)
+    segment_counts: dict[str, int] = {}
+    for row in rfm_rows:
+        segment = row["segment"]
+        segment_counts[segment] = segment_counts.get(segment, 0) + 1
+
+    purchase_events = [event for event in events if event.get("event_type") == "purchase"]
+    if orders:
+        order_count = len(orders)
+        revenue = sum(
+            float(order.get("total") or 0)
+            for order in orders
+            if str(order.get("status", "")).casefold() not in {"cancelled", "canceled", "refunded"}
+        )
+    else:
+        order_ids = {str(event["order_id"]) for event in purchase_events if event.get("order_id")}
+        order_count = len(order_ids) + sum(1 for event in purchase_events if not event.get("order_id"))
+        product_prices = {product.get("id"): float(product.get("price") or 0) for product in products}
+        revenue = sum(
+            float(event.get("amount") if event.get("amount") is not None
+                  else product_prices.get(event.get("product_id"), 0) * int(event.get("quantity") or 1))
+            for event in purchase_events
+        )
+
+    return {
+        "customers": len(customers),
+        "orders": order_count,
+        "revenue": round(revenue, 2),
+        "products": len(products),
+        "segments": [
+            {"name": name, "customers": count}
+            for name, count in sorted(segment_counts.items(), key=lambda item: item[0])
+        ],
+        "is_empty": not bool(customers or products or orders or events),
+    }
+
+
+SEGMENT_GUIDANCE = {
+    "Loyal regulars": {
+        "description": "Recent, frequent buyers with strong customer value.",
+        "suggested_action": "Reward loyalty with early access or a tailored VIP offer.",
+    },
+    "Steady shoppers": {
+        "description": "Customers who return and purchase at a steady pace.",
+        "suggested_action": "Encourage the next purchase with useful reminders or category bundles.",
+    },
+    "Occasional shoppers": {
+        "description": "Customers with purchase history but less frequent activity.",
+        "suggested_action": "Share personalized recommendations and a simple second-purchase offer.",
+    },
+    "At risk or inactive": {
+        "description": "Customers whose purchase activity has slowed or lapsed.",
+        "suggested_action": "Use a win-back message with refreshed picks and a clear return incentive.",
+    },
+    "No purchases yet": {
+        "description": "Customer records without a completed purchase in the current data.",
+        "suggested_action": "Start with a welcome journey and popular product recommendations.",
+    },
+}
+
+
+def segment_summary(customers: list[dict], events: list[dict], products: list[dict]) -> dict:
+    """Group current customer RFM rows and label when the sample is still small."""
+    rfm_rows = build_rfm(customers, events, products)
+    grouped: dict[str, list[dict]] = {}
+    for row in rfm_rows:
+        grouped.setdefault(row["segment"], []).append(row)
+    for rows in grouped.values():
+        rows.sort(key=lambda row: (str(row.get("name") or "").casefold(), row["customer_id"]))
+
+    active_customers = sum(1 for row in rfm_rows if row["has_purchase"])
+    cluster_count = len([name for name in grouped if name != "No purchases yet"])
+    lifecycle_grouped: dict[str, list[dict]] = {}
+    for row in rfm_rows:
+        lifecycle_grouped.setdefault(row.get("lifecycle_segment", "New customers"), []).append(row)
+    if not rfm_rows:
+        data_status = "empty"
+        status_message = "No customer data yet. Upload customer records to build RFM segments."
+    elif active_customers == 0:
+        data_status = "no_purchase_history"
+        status_message = "Customers are loaded, but no purchases are recorded yet. RFM groups will appear after order history is imported."
+    elif active_customers < 10 or cluster_count < 2:
+        data_status = "limited_data"
+        status_message = (
+            f"Early data: {active_customers} customer(s) have purchase history across {cluster_count} group(s). "
+            "K-Means can form up to four groups; these assignments may shift as more purchase history is added."
+        )
+    else:
+        data_status = "ready"
+        status_message = f"RFM values are grouped into {cluster_count} K-Means segments."
+
+    segments = []
+    for name in sorted(grouped):
+        guidance = SEGMENT_GUIDANCE.get(name, {
+            "description": "Customers with similar recency, purchase frequency, and spend.",
+            "suggested_action": "Review recent activity and tailor the next campaign to this group.",
+        })
+        segments.append({
+            "name": name,
+            "customers": grouped[name],
+            "customer_count": len(grouped[name]),
+            **guidance,
+        })
+
+    return {
+        "method": "RFM + K-Means",
+        "customer_count": len(rfm_rows),
+        "customers_with_purchase_history": active_customers,
+        "cluster_count": cluster_count,
+        "data_status": data_status,
+        "status_message": status_message,
+        "segments": segments,
+        "lifecycle_segments": [
+            {"name": name, "customer_count": len(rows), "customers": rows}
+            for name, rows in sorted(lifecycle_grouped.items())
+        ],
     }

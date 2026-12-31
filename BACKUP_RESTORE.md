@@ -1,6 +1,6 @@
-# STREETLANE backup and restore
+﻿# STREETLANE backup and restore
 
-Render PostgreSQL + Netlify frontend. Backups are taken at the database provider; this repository never automates a production restore and never overwrites production data automatically.
+Managed PostgreSQL + Cloudflare Pages frontend. Backups are taken at the database provider; this repository never automates a production restore and never overwrites production data automatically.
 
 ## Backups
 
@@ -21,20 +21,20 @@ Store the backup file outside Git (`.env`, secrets, database backups, and logs a
 
 ## Restore
 
-Restore only into a staging or fresh target database, never directly over production without an explicit, approved change:
+Restore only into a separately provisioned empty staging or recovery database. Do not reset, clean, or overwrite an existing database:
 
 ```powershell
-pg_restore --format=custom --no-owner --clean --if-exists --host $env:PGHOST --port $env:PGPORT --username $env:PGUSER --dbname $env:PGDATABASE --file $backupFile
+pg_restore --format=custom --no-owner --no-privileges --host $env:PGHOST --port $env:PGPORT --username $env:PGUSER --dbname $env:PGDATABASE $backupFile
 ```
 
-After restore, run `alembic upgrade head` against the target and verify schema/table counts before pointing the API at it.
+After restore, verify the Alembic revision and schema/table counts before pointing any API at it. If the archive is from before a migration, rehearse `alembic upgrade head` only on that isolated recovery target.
 
 ## Do not overwrite production data
 
 - `backend/migrate_json_to_postgres.py` stops if a target collection already has rows; it does not remove or alter source JSON.
 - Run JSON imports only against a separate, empty staging database and reconcile counts first.
-- Render pre-deploy runs `alembic upgrade head` only; there is no destructive automatic downgrade.
+- Render runs `alembic upgrade head` once in the pre-deploy command. There is no destructive automatic downgrade.
 
 ## Rollback
 
-Use Render deploy history to roll back the API and Netlify site together. Database schema changes must remain backward-compatible with the previous app version.
+Use Render deploy history and the Cloudflare Pages deployment history to roll back the API and frontend together. Database schema changes must remain backward-compatible with the previous app version.

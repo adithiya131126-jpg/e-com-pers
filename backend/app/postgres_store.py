@@ -3,7 +3,7 @@
 from datetime import datetime
 from uuid import uuid4
 
-from sqlalchemy import delete, inspect, select, text
+from sqlalchemy import delete, func, inspect, select, text
 from sqlalchemy.orm import sessionmaker
 
 from app.models import (
@@ -17,9 +17,12 @@ from app.models import (
     OrderItem,
     Product,
     ProductReview,
+    Shop,
+    Tenant,
     User,
     Wishlist,
 )
+from app.tenancy import current_scope
 
 
 def as_datetime(value):
@@ -49,33 +52,232 @@ class SQLAlchemyDataStore:
     def schema_ready(self) -> bool:
         if self.engine is None:
             return False
-        return inspect(self.engine).has_table("alembic_version")
+        if not inspect(self.engine).has_table("alembic_version"):
+            return False
+        with self.engine.connect() as connection:
+            revision = connection.execute(text("SELECT version_num FROM alembic_version LIMIT 1")).scalar_one_or_none()
+        return revision == "20261230_0005"
 
     def read_collection(self, name: str) -> list[dict]:
         with self.sessions() as session:
+            scope = current_scope()
+            query = select(CollectionDocument).where(CollectionDocument.collection == name)
+            if scope:
+                query = query.where(CollectionDocument.tenant_id == scope.tenant_id)
+                if scope.shop_id:
+                    query = query.where(CollectionDocument.shop_id == scope.shop_id)
             rows = session.scalars(
-                select(CollectionDocument)
-                .where(CollectionDocument.collection == name)
-                .order_by(CollectionDocument.position, CollectionDocument.id)
+                query.order_by(CollectionDocument.position, CollectionDocument.id)
             ).all()
             return [row.payload for row in rows]
 
     def write_collection(self, name: str, rows: list[dict]) -> None:
+        scope = current_scope()
         with self.sessions.begin() as session:
-            previous_rows = list(session.scalars(
-                select(CollectionDocument.payload).where(CollectionDocument.collection == name)
-            ).all())
-            session.execute(delete(CollectionDocument).where(CollectionDocument.collection == name))
+            if name == "tenants":
+                for row in rows:
+                    tenant_id = str(row.get("id") or "")
+                    if tenant_id:
+                        session.merge(Tenant(
+                            id=tenant_id, name=str(row.get("name") or ""),
+                            created_at=as_datetime(row.get("created_at")) or datetime.now().astimezone(),
+                        ))
+            elif name == "shops":
+                for row in rows:
+                    tenant_id = str(row.get("tenant_id") or (scope.tenant_id if scope else ""))
+                    shop_id = str(row.get("id") or "")
+                    if tenant_id and shop_id:
+                        session.merge(Shop(
+                            tenant_id=tenant_id, id=shop_id,
+                            name=str(row.get("name") or ""),
+                            status=str(row.get("status") or "pending_verification"),
+                            created_at=as_datetime(row.get("created_at")) or datetime.now().astimezone(),
+                        ))
+                if scope:
+                    retained_ids = [str(row.get("id")) for row in rows if row.get("id")]
+                    stale_shops = delete(Shop).where(Shop.tenant_id == scope.tenant_id)
+                    if retained_ids:
+                        stale_shops = stale_shops.where(Shop.id.not_in(retained_ids))
+                    session.execute(stale_shops)
+            previous_query = select(CollectionDocument.payload).where(CollectionDocument.collection == name)
+            delete_query = delete(CollectionDocument).where(CollectionDocument.collection == name)
+            if scope:
+                previous_query = previous_query.where(CollectionDocument.tenant_id == scope.tenant_id)
+                delete_query = delete_query.where(CollectionDocument.tenant_id == scope.tenant_id)
+                if scope.shop_id:
+                    previous_query = previous_query.where(CollectionDocument.shop_id == scope.shop_id)
+                    delete_query = delete_query.where(CollectionDocument.shop_id == scope.shop_id)
+            previous_rows = list(session.scalars(previous_query).all())
+            session.execute(delete_query)
             session.add_all([
                 CollectionDocument(
                     collection=name,
                     document_id=self._document_id(name, row),
+                    tenant_id=scope.tenant_id if scope else str(row.get("tenant_id") or "legacy"),
+                    shop_id=(scope.shop_id or row.get("shop_id")) if scope else row.get("shop_id"),
                     position=index,
-                    payload=row,
+                    payload={**row, **({"tenant_id": scope.tenant_id} if scope else {}), **({"shop_id": scope.shop_id} if scope and scope.shop_id else {})},
                 )
                 for index, row in enumerate(rows)
             ])
-            self._mirror_domain_rows(session, name, rows, previous_rows)
+            # Tenant-owned records stay in the scope-aware compatibility table until
+            # every normalized domain table has tenant and shop foreign keys.
+            if scope is None:
+                self._mirror_domain_rows(session, name, rows, previous_rows)
+
+    def insert_shop_integration_event(
+        self, event: dict, purchase_line: dict | None = None,
+        product_update: dict | None = None,
+    ) -> bool:
+        """Atomically deduplicate a shop event and persist related domain documents."""
+        scope = current_scope()
+        if not scope or not scope.tenant_id or not scope.shop_id:
+            raise RuntimeError("Shop integration events require an authenticated tenant and shop scope.")
+        dialect = self.engine.dialect.name
+        if dialect == "postgresql":
+            from sqlalchemy.dialects.postgresql import insert
+        elif dialect == "sqlite":
+            from sqlalchemy.dialects.sqlite import insert
+        else:
+            raise RuntimeError("Atomic shop event ingestion requires PostgreSQL or SQLite.")
+
+        with self.sessions.begin() as session:
+            position = session.scalar(select(func.coalesce(func.max(CollectionDocument.position), -1) + 1).where(
+                CollectionDocument.collection == "events",
+                CollectionDocument.tenant_id == scope.tenant_id,
+                CollectionDocument.shop_id == scope.shop_id,
+            )) or 0
+            statement = insert(CollectionDocument).values(
+                collection="events", tenant_id=scope.tenant_id, shop_id=scope.shop_id,
+                document_id=str(event["id"]), position=position,
+                payload={**event, "tenant_id": scope.tenant_id, "shop_id": scope.shop_id},
+            ).on_conflict_do_nothing(index_elements=[
+                CollectionDocument.collection, CollectionDocument.document_id,
+                CollectionDocument.tenant_id, CollectionDocument.shop_id,
+            ]).returning(CollectionDocument.id)
+            if session.scalar(statement) is None:
+                return False
+
+            if purchase_line:
+                order_id = str(purchase_line["order_id"])
+                if dialect == "postgresql":
+                    lock_key = f"shop-order:{scope.tenant_id}:{scope.shop_id}:{order_id}"
+                    session.execute(text("SELECT pg_advisory_xact_lock(hashtext(:key))"), {"key": lock_key})
+                order = session.scalar(select(CollectionDocument).where(
+                    CollectionDocument.collection == "orders",
+                    CollectionDocument.document_id == order_id,
+                    CollectionDocument.tenant_id == scope.tenant_id,
+                    CollectionDocument.shop_id == scope.shop_id,
+                ).with_for_update())
+                if order is None:
+                    payload = {
+                        "id": order_id, "customer_id": purchase_line["customer_id"],
+                        "status": "demo_complete", "currency": purchase_line["currency"],
+                        "created_at": purchase_line["created_at"], "total": 0, "items": [],
+                        "tenant_id": scope.tenant_id, "shop_id": scope.shop_id,
+                    }
+                    order_position = session.scalar(select(func.coalesce(func.max(CollectionDocument.position), -1) + 1).where(
+                        CollectionDocument.collection == "orders",
+                        CollectionDocument.tenant_id == scope.tenant_id,
+                        CollectionDocument.shop_id == scope.shop_id,
+                    )) or 0
+                    order = CollectionDocument(
+                        collection="orders", tenant_id=scope.tenant_id, shop_id=scope.shop_id,
+                        document_id=order_id, position=order_position, payload=payload,
+                    )
+                    session.add(order)
+                elif str(order.payload.get("customer_id")) != str(purchase_line["customer_id"]):
+                    raise ValueError("The order ID is already assigned to another customer.")
+                payload = dict(order.payload)
+                items = list(payload.get("items") or [])
+                purchase_event_id = str(purchase_line["purchase_event_id"])
+                if not any(str(item.get("purchase_event_id")) == purchase_event_id for item in items):
+                    items.append({key: value for key, value in purchase_line.items() if key not in {"order_id", "customer_id", "currency", "created_at"}})
+                    payload["items"] = items
+                    payload["total"] = round(sum(float(item.get("unit_price") or 0) * int(item.get("quantity") or 1) for item in items), 2)
+                    payload["currency"] = purchase_line["currency"]
+                    order.payload = payload
+            if product_update:
+                product_id = str(product_update["id"])
+                product_document = session.scalar(select(CollectionDocument).where(
+                    CollectionDocument.collection == "products",
+                    CollectionDocument.document_id == product_id,
+                    CollectionDocument.tenant_id == scope.tenant_id,
+                    CollectionDocument.shop_id == scope.shop_id,
+                ).with_for_update())
+                if product_document is None:
+                    product_position = session.scalar(select(func.coalesce(func.max(CollectionDocument.position), -1) + 1).where(
+                        CollectionDocument.collection == "products",
+                        CollectionDocument.tenant_id == scope.tenant_id,
+                        CollectionDocument.shop_id == scope.shop_id,
+                    )) or 0
+                    session.add(CollectionDocument(
+                        collection="products", tenant_id=scope.tenant_id, shop_id=scope.shop_id,
+                        document_id=product_id, position=product_position,
+                        payload={**product_update, "tenant_id": scope.tenant_id, "shop_id": scope.shop_id},
+                    ))
+                else:
+                    product_document.payload = {
+                        **product_update, "tenant_id": scope.tenant_id, "shop_id": scope.shop_id,
+                    }
+        return True
+
+    def upsert_shop_document(self, collection: str, row: dict) -> bool:
+        """Atomically upsert one tenant/shop-scoped integration document."""
+        scope = current_scope()
+        if collection not in {"customers", "users", "products"}:
+            raise ValueError("Unsupported shop document collection.")
+        if not scope or not scope.tenant_id or not scope.shop_id:
+            raise RuntimeError("Shop document upserts require an authenticated tenant and shop scope.")
+        document_id = str(row.get("id") or "")
+        if not document_id:
+            raise ValueError("A stable shop document ID is required.")
+        dialect = self.engine.dialect.name
+        if dialect == "postgresql":
+            from sqlalchemy.dialects.postgresql import insert
+        elif dialect == "sqlite":
+            from sqlalchemy.dialects.sqlite import insert
+        else:
+            raise RuntimeError("Atomic shop upserts require PostgreSQL or SQLite.")
+
+        with self.sessions.begin() as session:
+            email = str(row.get("email") or "").strip().casefold()
+            if email:
+                if dialect == "postgresql":
+                    lock_key = f"shop-email:{scope.tenant_id}:{scope.shop_id}:{email}"
+                    session.execute(text("SELECT pg_advisory_xact_lock(hashtext(:key))"), {"key": lock_key})
+                email_owner = session.scalar(select(CollectionDocument.id).where(
+                    CollectionDocument.collection == collection,
+                    CollectionDocument.tenant_id == scope.tenant_id,
+                    CollectionDocument.shop_id == scope.shop_id,
+                    CollectionDocument.document_id != document_id,
+                    CollectionDocument.payload["email"].as_string() == email,
+                ).limit(1))
+                if email_owner is not None:
+                    raise ValueError("Email is already assigned to another customer.")
+            existing = session.scalar(select(CollectionDocument.id).where(
+                CollectionDocument.collection == collection,
+                CollectionDocument.tenant_id == scope.tenant_id,
+                CollectionDocument.shop_id == scope.shop_id,
+                CollectionDocument.document_id == document_id,
+            ))
+            created = existing is None
+            position = session.scalar(select(func.coalesce(func.max(CollectionDocument.position), -1) + 1).where(
+                CollectionDocument.collection == collection,
+                CollectionDocument.tenant_id == scope.tenant_id,
+                CollectionDocument.shop_id == scope.shop_id,
+            )) or 0 if created else None
+            statement = insert(CollectionDocument).values(
+                collection=collection, tenant_id=scope.tenant_id, shop_id=scope.shop_id,
+                document_id=document_id, position=position or 0,
+                payload={**row, "tenant_id": scope.tenant_id, "shop_id": scope.shop_id},
+            ).on_conflict_do_update(
+                index_elements=[CollectionDocument.collection, CollectionDocument.document_id,
+                                CollectionDocument.tenant_id, CollectionDocument.shop_id],
+                set_={"payload": {**row, "tenant_id": scope.tenant_id, "shop_id": scope.shop_id}},
+            )
+            session.execute(statement)
+            return created
 
     @staticmethod
     def _document_id(name: str, row: dict) -> str:
@@ -101,12 +303,13 @@ class SQLAlchemyDataStore:
                 user.city = str(row.get("city") or "")
                 user.interests = row.get("interests") or []
                 user.is_inactive = bool(row.get("is_inactive", False))
+                user.tenant_id = row.get("tenant_id")
                 user.created_at = as_datetime(row.get("created_at")) or user.created_at
                 user.last_active_at = as_datetime(row.get("last_active_at"))
                 user.profile_data = row
                 if role:
                     user.role = role
-                elif row.get("role") in {"admin", "customer"}:
+                elif row.get("role") in {"admin", "customer", "owner"}:
                     user.role = row["role"]
                     user.password_hash = row.get("password_hash")
         elif name == "products":

@@ -1,4 +1,4 @@
-# STREETLANE production deployment preparation
+﻿# STREETLANE production deployment preparation
 
 This guide covers the prepared Docker Compose, FastAPI, PostgreSQL, and Nginx setup. It does not create AWS resources. The production stack expects an EC2 host, private RDS PostgreSQL, and a DNS name that you control. Replace every example value on the server; no real domain or credentials are included here.
 
@@ -21,13 +21,15 @@ Generate a JWT key locally. This prints the generated value in your PowerShell w
 [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(48))
 ```
 
-Set `APP_ENV=production`, `DATA_BACKEND=postgres`, `DEMO_MODE=false`, `SYNTHETIC_DEMO_DATA=false`, and `LOCAL_ADMIN_MODE=false`. Configure `JWT_SECRET_KEY`, `ADMIN_EMAIL`, and `ADMIN_PASSWORD`. Keep `CAMPAIGN_TEST_MODE=true` and `ALLOW_LIVE_CAMPAIGNS=false` until email sending is explicitly verified. The API refuses to start in production if these security settings are inconsistent.
+Set `APP_ENV=production`, `DATA_BACKEND=postgres`, `DEMO_MODE=false`, `SYNTHETIC_DEMO_DATA=false`, and `LOCAL_ADMIN_MODE=false`. Configure `JWT_SECRET_KEY`, `PUBLIC_API_URL`, and tenant-safe database settings. Keep `AUTH_EMAIL_ENABLED=false`, `EMAIL_VERIFICATION_REQUIRED=false`, `CAMPAIGN_TEST_MODE=true`, and `ALLOW_LIVE_CAMPAIGNS=false`. Email and SMS delivery, including test messages, is hard-disabled.
 
 ## Production architecture and network rules
 
 `docker-compose.production.yml` runs the FastAPI API and the static frontend/Nginx gateway. PostgreSQL is external RDS; this file does not publish or run a PostgreSQL service. Only Nginx publishes ports 80 and 443. The backend is exposed only on the private Compose network. Nginx serves the React app, proxies `/api` to FastAPI, and overwrites forwarded client-IP headers before Uvicorn uses them for rate limits.
 
-Rate limits are process-local sliding windows: login 10/minute/IP, registration 5/hour/IP, test email 3/minute/IP, and campaign runs 5/minute/IP. Compose runs one Uvicorn worker, so these limits apply consistently on this single EC2 instance. If the deployment later scales to multiple API workers/hosts, move counters to a shared store or add an edge rate limit before increasing worker count.
+Rate limits use atomic PostgreSQL fixed-window counters keyed by operation, tenant, shop, and remote IP, so all API instances share the same limits. JSON development keeps an in-process limiter. The PostgreSQL migration creates the hashed-key counter table; old counters are pruned after 24 hours.
+
+Production campaign simulations use PostgreSQL-backed shared job claims. Jobs honor per-tenant pause controls, but delivery and delivery retries are disabled. The application never opens an SMTP connection; campaigns remain previews/simulations.
 
 Suggested AWS security-group rules when you later create infrastructure:
 
@@ -182,5 +184,5 @@ Schema changes are forward-only; the initial migration refuses a destructive dow
 
 - The storefront keeps the local demo-customer picker only in demo mode. Production mode shows customer sign-in/registration, keeps JWTs in memory, and sends tokens to owner-scoped customer APIs. The production `/api/customers` response does not expose the account directory.
 - PostgreSQL runtime uses a collection compatibility store with normalized mirrors. Run the import against a staging RDS instance and reconcile counts/relationships before production traffic.
-- AWS resource creation, CloudWatch alarms/log shipping, S3 integration, RDS backup policy, security-group setup, DNS, and real Gmail SMTP delivery remain unverified and are not performed by these files.
+- AWS resource creation, monitoring, RDS backup/restore rehearsal, DNS, and all cloud deployment remain unverified and are not performed by these files.
 - Checkout remains a demo flow; no payment gateway is integrated.

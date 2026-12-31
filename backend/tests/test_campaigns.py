@@ -50,6 +50,10 @@ def sample_store():
         "products": [
             {"id": "p001", "name": "Everyday Tee", "category": "T-shirts", "price": 800, "tags": ["tee"]},
             {"id": "p002", "name": "Court Sneaker", "category": "Sneakers", "price": 2400, "tags": ["shoe"]},
+            {"id": "p003", "name": "Canvas Cap", "category": "Accessories", "price": 600, "tags": ["cap"]},
+            {"id": "p004", "name": "Runner Short", "category": "Shorts", "price": 1200, "tags": ["shorts"]},
+            {"id": "p005", "name": "Street Hoodie", "category": "Hoodies", "price": 2200, "tags": ["hoodie"]},
+            {"id": "p006", "name": "Everyday Socks", "category": "Accessories", "price": 300, "tags": ["socks"]},
         ],
         "events": [],
         "carts": [{"customer_id": "customer-cart", "product_id": "p001", "quantity": 2, "added_at": old}],
@@ -70,14 +74,16 @@ class CampaignTests(unittest.TestCase):
         self.assertIn("Cart Person", preview["text"])
         self.assertIn("Everyday Tee × 2", preview["text"])
         self.assertIn("Court Sneaker", preview["text"])
+        self.assertEqual(preview["text"].count("Popular with shoppers"), 5)
+        self.assertIn("₹2,400", preview["text"])
+        self.assertIn("Five picks for you", preview["html"])
 
     def test_missing_app_password_shows_preview(self):
         manager = EmailCampaignManager(settings(gmail_address="sender@example.test"), sample_store())
         result = manager.run_campaign("abandoned_cart")
 
         self.assertEqual(result["summary"]["preview"], 1)
-        self.assertIn("GMAIL_APP_PASSWORD", result["send_log"][0]["detail"])
-        self.assertIn("2-Step Verification", result["send_log"][0]["detail"])
+        self.assertIn("Simulation only", result["send_log"][0]["detail"])
 
     def test_missing_app_password_has_friendly_configuration_error(self):
         error = gmail_app_password_configuration_error(" \t ")
@@ -95,8 +101,7 @@ class CampaignTests(unittest.TestCase):
 
         self.assertEqual(result["summary"]["preview"], 1)
         detail = result["send_log"][0]["detail"]
-        self.assertIn("16-character", detail)
-        self.assertIn("create an App Password", detail)
+        self.assertIn("Simulation only", detail)
         self.assertNotIn(malformed, detail)
         self.assertFalse(result["email_configured"])
 
@@ -119,6 +124,8 @@ class CampaignTests(unittest.TestCase):
 
         self.assertEqual(first["summary"]["sent"], 1)
         self.assertEqual(second["summary"]["skipped"], 1)
+        self.assertEqual(second["summary"]["already_sent"], 1)
+        self.assertIn("Already sent", second["send_log"][0]["detail"])
         self.assertEqual(recipients, ["test-inbox@example.test"])
         self.assertNotIn("cart-person@example.test", recipients)
         self.assertEqual(store.read_collection("campaign_logs")[0]["status"], "sent")
@@ -151,6 +158,42 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(preview["customer_name"], "Inactive Person")
         self.assertIn("Inactive Person", preview["text"])
         self.assertIn("Court Sneaker", preview["text"])
+        self.assertEqual(preview["text"].count("Popular with shoppers"), 5)
+
+    def test_campaign_preview_returns_exact_html_and_text_without_writing_log(self):
+        store = sample_store()
+        manager = EmailCampaignManager(settings(), store)
+
+        result = manager.preview_campaign("abandoned_cart")
+
+        self.assertEqual(result["recipient"], "test-inbox@example.test")
+        self.assertEqual(len(result["previews"]), 1)
+        preview = result["previews"][0]
+        self.assertEqual(preview["customer_name"], "Cart Person")
+        self.assertIn("Everyday Tee × 2", preview["text"])
+        self.assertEqual(preview["text"].count("Popular with shoppers"), 5)
+        self.assertIn("<ol", preview["html"])
+        self.assertEqual(store.read_collection("campaign_logs"), [])
+
+    def test_reset_test_log_removes_only_test_entries_and_is_test_mode_only(self):
+        store = sample_store()
+        store.write_collection("campaign_logs", [
+            {"id": "test", "test_mode": True},
+            {"id": "live", "test_mode": False},
+            {"id": "old", "test_mode": None},
+        ])
+        result = EmailCampaignManager(settings(), store).reset_test_log()
+
+        self.assertEqual(result["removed"], 1)
+        self.assertEqual([row["id"] for row in store.read_collection("campaign_logs")], ["live", "old"])
+        with self.assertRaisesRegex(RuntimeError, "only when CAMPAIGN_TEST_MODE=true"):
+            EmailCampaignManager(settings(campaign_test_mode=False), store).reset_test_log()
+
+    def test_manual_test_email_rejects_any_recipient_except_test_email(self):
+        manager = EmailCampaignManager(settings(), sample_store())
+
+        with self.assertRaisesRegex(ValueError, "only to the configured TEST_EMAIL"):
+            manager.send_manual_test_email("other@gmail.com")
 
     def test_live_mode_uses_customer_address_only_when_explicitly_enabled(self):
         store = sample_store()
@@ -181,7 +224,7 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(result["summary"]["skipped"], 1)
         self.assertIn("consent is not recorded", result["send_log"][0]["detail"])
 
-    def test_gmail_smtp_uses_starttls_credentials_and_test_recipient(self):
+    def test_outbound_email_is_hard_disabled_without_opening_smtp(self):
         manager = EmailCampaignManager(settings(
             gmail_address="sender@example.test", gmail_app_password="abcd efgh ijkl mnop",
         ), sample_store())
@@ -191,83 +234,16 @@ class CampaignTests(unittest.TestCase):
         message = {"subject": "Subject", "text": "Body", "html": "<p>Body</p>"}
 
         with patch("app.campaigns.smtplib.SMTP", return_value=smtp) as connect:
-            manager._send_email("test-inbox@example.test", message)
+            with self.assertRaisesRegex(RuntimeError, "disabled by system policy"):
+                manager._send_email("test-inbox@example.test", message)
+        connect.assert_not_called()
+        smtp.send_message.assert_not_called()
 
-        connect.assert_called_once_with("smtp.gmail.com", 587, timeout=30)
-        self.assertEqual(
-            smtp.method_calls[:4],
-            [unittest.mock.call.ehlo(), unittest.mock.call.starttls(context=unittest.mock.ANY),
-             unittest.mock.call.ehlo(), unittest.mock.call.login("sender@example.test", "abcdefghijklmnop")],
-        )
-        smtp.starttls.assert_called_once_with(context=unittest.mock.ANY)
-        tls_context = smtp.starttls.call_args.kwargs["context"]
-        self.assertIsInstance(tls_context, ssl.SSLContext)
-        self.assertTrue(tls_context.check_hostname)
-        self.assertEqual(tls_context.verify_mode, ssl.CERT_REQUIRED)
-        smtp.login.assert_called_once_with("sender@example.test", "abcdefghijklmnop")
-        email = smtp.send_message.call_args.args[0]
-        self.assertEqual(email["To"], "test-inbox@example.test")
-        self.assertEqual(email["Subject"], "Subject")
-        self.assertIn("Body", email.get_body(preferencelist=("plain",)).get_content())
-        self.assertTrue(email.get_body(preferencelist=("html",)).get_content().startswith("<p>Body</p>"))
-
-    def test_smtp_diagnostics_identify_failure_stage_without_secrets(self):
-        password = "a1b2c3d4e5f6g7h8"
-        sender = "sender@example.test"
-        recipient = "test-inbox@example.test"
-        message = {"subject": "private subject", "text": "private body", "html": "<p>private body</p>"}
-        manager = EmailCampaignManager(settings(
-            gmail_address=sender, gmail_app_password=password,
-        ), sample_store())
-
-        stages = (
-            ("SMTP connection", "connect"),
-            ("initial EHLO", "ehlo1"),
-            ("STARTTLS handshake", "starttls"),
-            ("second EHLO", "ehlo2"),
-            ("Gmail authentication", "login"),
-            ("sending message", "send_message"),
-        )
-        for expected_stage, failing_operation in stages:
-            with self.subTest(stage=expected_stage):
-                smtp = Mock()
-                smtp.__enter__ = Mock(return_value=smtp)
-                smtp.__exit__ = Mock(return_value=False)
-                smtp.ehlo.side_effect = [None, None]
-                smtp.login.return_value = (235, b"authenticated")
-                smtp.starttls.return_value = (220, b"ready")
-                error = OSError(
-                    f"failure containing {password} {sender} {recipient} "
-                    f"{message['subject']} {message['text']}"
-                )
-                if failing_operation == "connect":
-                    smtp_factory = Mock(side_effect=error)
-                else:
-                    smtp_factory = Mock(return_value=smtp)
-                    if failing_operation == "ehlo1":
-                        smtp.ehlo.side_effect = error
-                    elif failing_operation == "starttls":
-                        smtp.starttls.side_effect = error
-                    elif failing_operation == "ehlo2":
-                        smtp.ehlo.side_effect = [None, error]
-                    elif failing_operation == "login":
-                        smtp.login.side_effect = error
-                    else:
-                        smtp.send_message.side_effect = error
-
-                with patch("app.campaigns.smtplib.SMTP", smtp_factory):
-                    with self.assertLogs("app.campaigns", level=logging.ERROR) as captured:
-                        with self.assertRaises(OSError):
-                            manager._send_email(recipient, message)
-
-                diagnostic = "\n".join(captured.output)
-                self.assertIn(f"stage={expected_stage}", diagnostic)
-                self.assertIn("exception_type=OSError", diagnostic)
-                self.assertNotIn(password, diagnostic)
-                self.assertNotIn(sender, diagnostic)
-                self.assertNotIn(recipient, diagnostic)
-                self.assertNotIn(message["subject"], diagnostic)
-                self.assertNotIn(message["text"], diagnostic)
+    def test_delivery_failure_reason_discloses_no_smtp_or_secret(self):
+        manager = EmailCampaignManager(settings(), sample_store())
+        detail = manager._delivery_error(RuntimeError("Outbound email is disabled by system policy."))
+        self.assertIn("disabled", detail.lower())
+        self.assertNotIn("smtp.gmail.com", detail)
 
     def test_safe_smtp_diagnostic_checks_both_tls_modes_without_auth_or_send(self):
         tls_socket = Mock()
@@ -354,12 +330,13 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(result["status"], "sent")
         self.assertEqual(recipients, ["test-inbox@example.test"])
 
-    def test_manual_test_email_sends_one_message_to_exact_valid_gmail_recipient(self):
+    def test_manual_test_email_sends_only_to_configured_test_email(self):
         store = sample_store()
         manager = EmailCampaignManager(settings(
             gmail_address="sender@example.test",
             gmail_app_password="abcd efgh ijkl mnop",
             campaign_test_mode=True,
+            test_email="client+order@gmail.com",
         ), store)
         recipients = []
         manager._send_email = lambda recipient, _message: recipients.append(recipient)
@@ -406,6 +383,7 @@ class CampaignTests(unittest.TestCase):
             gmail_address=sender,
             gmail_app_password="abcd efgh ijkl mnop",
             campaign_test_mode=True,
+            test_email="client@gmail.com",
         ), sample_store())
         manager._send_email = Mock(side_effect=smtplib.SMTPAuthenticationError(
             535, f"rejected {sender} {password}".encode(),
@@ -445,7 +423,7 @@ class CampaignTests(unittest.TestCase):
                 main.require_local_admin_origin("https://attacker.example", request)
             self.assertEqual(rejected.exception.status_code, 403)
 
-    def test_manual_email_endpoint_sends_only_to_entered_recipient_from_local_admin(self):
+    def test_manual_email_endpoint_rejects_delivery_without_sending(self):
         from app import main
 
         previous = main.campaign_manager
@@ -453,26 +431,28 @@ class CampaignTests(unittest.TestCase):
             gmail_address="sender@example.test",
             gmail_app_password="abcd efgh ijkl mnop",
             campaign_test_mode=True,
+            test_email="client@gmail.com",
         ), sample_store())
         recipients = []
         manager._send_email = lambda recipient, _message: recipients.append(recipient)
         main.campaign_manager = manager
         try:
-            result = main.send_manual_admin_test_email(
-                body=main.ManualTestEmailRequest(recipient="client@gmail.com"),
-                origin="http://localhost:5173",
-                http_request=Request({
+            with self.assertRaises(HTTPException) as rejected:
+                main.send_manual_admin_test_email(
+                    body=main.ManualTestEmailRequest(recipient="client@gmail.com"),
+                    origin="http://localhost:5173",
+                    http_request=Request({
                     "type": "http", "http_version": "1.1", "method": "POST", "scheme": "http",
                     "path": "/api/admin/campaigns/manual-test-email", "raw_path": b"/api/admin/campaigns/manual-test-email",
                     "query_string": b"", "headers": [(b"host", b"localhost:8000")],
                     "client": ("127.0.0.1", 50000), "server": ("localhost", 8000),
-                }),
-            )
+                    }),
+                )
         finally:
             main.campaign_manager = previous
 
-        self.assertEqual(result["status"], "sent")
-        self.assertEqual(recipients, ["client@gmail.com"])
+        self.assertEqual(rejected.exception.status_code, 409)
+        self.assertEqual(recipients, [])
 
     def test_smtp_error_message_is_preserved_for_dashboard(self):
         manager = EmailCampaignManager(settings(), sample_store())
@@ -512,19 +492,40 @@ class CampaignTests(unittest.TestCase):
         from app import main
 
         previous = main.campaign_manager
-        main.campaign_manager = EmailCampaignManager(settings(), sample_store())
+        store = sample_store()
+        store.write_collection("campaign_logs", [{"id": "old-test", "test_mode": True}])
+        main.campaign_manager = EmailCampaignManager(settings(), store)
         try:
             overview = main.admin_campaigns()
+            exact_preview = main.preview_admin_campaign("abandoned_cart")
             result = main.run_admin_campaign("abandoned_cart")
-            test_result = main.send_admin_test_email()
+            with self.assertRaises(HTTPException) as email_blocked:
+                main.send_admin_test_email()
+            reset_result = main.reset_admin_campaign_test_log()
         finally:
             main.campaign_manager = previous
 
         self.assertTrue(overview["test_mode"])
         self.assertEqual(len(overview["campaigns"]), 2)
-        self.assertEqual(result["summary"]["preview"], 1)
-        self.assertEqual(result["send_log"][0]["status"], "preview")
-        self.assertEqual(test_result["status"], "preview")
+        self.assertEqual(exact_preview["previews"][0]["recipient"], "test-inbox@example.test")
+        self.assertIn("Five picks for you", exact_preview["previews"][0]["html"])
+        self.assertTrue(result["simulation"])
+        self.assertFalse(result["delivery_enabled"])
+        self.assertEqual(result["sent"], 0)
+        self.assertEqual(email_blocked.exception.status_code, 409)
+        self.assertEqual(reset_result["removed"], 1)
+
+    def test_admin_campaign_reset_endpoint_refuses_live_mode(self):
+        from app import main
+
+        previous = main.campaign_manager
+        main.campaign_manager = EmailCampaignManager(settings(campaign_test_mode=False), sample_store())
+        try:
+            with self.assertRaises(HTTPException) as rejected:
+                main.reset_admin_campaign_test_log()
+        finally:
+            main.campaign_manager = previous
+        self.assertEqual(rejected.exception.status_code, 409)
 
     def test_scheduler_registers_both_daily_campaigns(self):
         from app.main import app, campaign_scheduler, lifespan

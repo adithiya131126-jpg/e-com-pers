@@ -1,4 +1,4 @@
-# AWS deployment checklist
+﻿# AWS deployment checklist
 
 This is a preparation checklist. No AWS resources have been created.
 
@@ -23,9 +23,10 @@ This is a preparation checklist. No AWS resources have been created.
 
 - [ ] Create `.env.production` on EC2 from `PRODUCTION_ENV.example`; do not commit it.
 - [ ] Set `APP_ENV=production`, `DATA_BACKEND=postgres`, `DEMO_MODE=false`, `SYNTHETIC_DEMO_DATA=false`, and `LOCAL_ADMIN_MODE=false`.
-- [ ] Generate a unique `JWT_SECRET_KEY` (48 random bytes encoded as Base64) and set a unique `ADMIN_EMAIL` / `ADMIN_PASSWORD`.
+- [ ] Generate a unique `JWT_SECRET_KEY` (48 random bytes encoded as Base64); verify tenant owner registration and authentication.
 - [ ] Set a private RDS `DATABASE_URL` using TLS verification and install the matching AWS RDS CA bundle.
 - [ ] Keep `CAMPAIGN_TEST_MODE=true` and `ALLOW_LIVE_CAMPAIGNS=false` until email delivery is intentionally verified.
+- [ ] Set `PUBLIC_API_URL`; keep `AUTH_EMAIL_ENABLED=false` and `EMAIL_VERIFICATION_REQUIRED=false`.
 - [ ] Leave `CORS_ORIGINS` empty for same-origin Nginx `/api` routing, or list only required HTTPS origins.
 - [ ] Restrict `.env.production` permissions to the deployment operator.
 
@@ -41,17 +42,20 @@ This is a preparation checklist. No AWS resources have been created.
 ## Runtime operations
 
 - [ ] Confirm `/api/health` is healthy and `/api/health/live` responds.
-- [ ] Confirm `/admin` requires an admin JWT; test `LOCAL_ADMIN_MODE=false` remotely.
+- [ ] Confirm tenant owner sign-in is required remotely and `LOCAL_ADMIN_MODE=false`; verify two tenants cannot read each other.
 - [ ] Confirm admin/customer authorization, rate limits, CORS, and campaign test-mode restriction.
+- [ ] Run two API instances against staging PostgreSQL and verify shared rate limits, scheduler single-claim behavior, lease recovery, retry, and pause handling.
+- [ ] Verify signed tracking and unsubscribe handlers with tests; no messages are delivered.
 - [ ] Enable and verify daily RDS backups/PITR and the host backup timer.
 - [ ] Perform a restore drill into a separate empty recovery database.
 - [ ] Configure CloudWatch logs, EC2/RDS metrics, alarms, and disk-space alerts.
 - [ ] Keep old immutable application image tags for rollback; review schema migrations as forward-compatible.
-- [ ] Verify real SMTP delivery only to a controlled inbox while campaign test mode remains on.
-- [ ] Do not represent checkout as paid until a payment gateway is integrated and tested.
+# SMTP delivery checks are prohibited; email and SMS remain hard-disabled.
+- [ ] Campaign-attributed revenue remains unavailable unless a sent campaign and a linked purchase event are both recorded.
+# Delivery and open-rate metrics are unavailable because campaign delivery is disabled.
 
 ## Launch gate
 
-- [ ] Add production customer sign-in/registration UI before enabling authenticated cart, wishlist, order, and review use in production.
+- [ ] Verify production tenant registration, shop onboarding, and tenant-scoped API key lifecycle before public launch.
 - [ ] Run backend/frontend tests, production build, Compose validation, migration rehearsal, and authenticated API checks against staging.
 - [ ] Review the security groups, TLS certificate, backups, admin authentication, and rollback target before public announcement.

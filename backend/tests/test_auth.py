@@ -3,7 +3,7 @@ from fastapi import HTTPException
 from starlette.requests import Request
 
 from app.auth import AuthError, AuthService
-from app.main import require_admin, require_customer
+from app.main import require_admin
 
 
 class MemoryUsers:
@@ -74,7 +74,7 @@ class AuthServiceTests(unittest.TestCase):
         self.assertEqual(self.auth.login("admin@example.test", "a-long-admin-password")["user"]["role"], "admin")
 
     def test_admin_login_reports_missing_account_and_wrong_password(self):
-        with self.assertRaisesRegex(AuthError, "Admin account not found"):
+        with self.assertRaisesRegex(AuthError, "Workspace owner account not found"):
             self.auth.login_admin("missing@example.test", "a-long-admin-password")
         self.auth.initialize_admin("admin@example.test", "a-long-admin-password")
         with self.assertRaisesRegex(AuthError, "Password is incorrect"):
@@ -95,7 +95,7 @@ class AuthServiceTests(unittest.TestCase):
         with self.assertRaisesRegex(AuthError, "not authorized"):
             self.auth.authenticate_token(result["access_token"])
 
-    def test_roles_are_separated_for_admin_and_customer_dependencies(self):
+    def test_workspace_owner_can_manage_workspace_but_customer_cannot(self):
         from unittest.mock import patch
 
         request = make_request("127.0.0.1", "localhost:8000")
@@ -104,13 +104,10 @@ class AuthServiceTests(unittest.TestCase):
                 require_admin(request, None)
             self.assertEqual(customer_to_admin.exception.status_code, 403)
 
-        with self.assertRaises(HTTPException) as admin_to_customer:
-            require_customer({"role": "admin"})
-        self.assertEqual(admin_to_customer.exception.status_code, 403)
-
         with patch("app.main.get_current_user", return_value={"role": "admin"}):
             self.assertEqual(require_admin(request, None)["role"], "admin")
-        self.assertEqual(require_customer({"role": "customer"})["role"], "customer")
+        with patch("app.main.settings.local_admin_mode", False), patch("app.main.get_current_user", return_value={"role": "owner", "tenant_id": "tenant-a"}):
+            self.assertEqual(require_admin(request, None)["role"], "owner")
 
     def test_local_admin_mode_skips_login_only_for_loopback_localhost_requests(self):
         from unittest.mock import patch
@@ -153,21 +150,21 @@ class AuthServiceTests(unittest.TestCase):
                 require_admin(make_request("127.0.0.1", "localhost:8000"), None)
         self.assertEqual(denied.exception.status_code, 401)
 
-    def test_production_admin_sign_in_uses_password_and_signed_token(self):
+    def test_production_workspace_owner_sign_in_uses_password_and_signed_token(self):
         from unittest.mock import patch
         from fastapi.security import HTTPAuthorizationCredentials
         from app import main
         from app.main import LoginRequest
 
-        self.auth.initialize_admin("admin@example.test", "a-long-admin-password")
+        self.auth.register_tenant("owner@example.test", "a-long-owner-password", "Workspace owner", "Owner shop")
         local_request = make_request("127.0.0.1", "localhost:8000")
         with patch.object(main, "auth_service", self.auth), patch.object(main.settings, "app_env", "production"), patch.object(main.settings, "local_admin_mode", True):
-            result = main.admin_login(LoginRequest(email="admin@example.test", password="a-long-admin-password"))
+            result = main.tenant_login(LoginRequest(email="owner@example.test", password="a-long-owner-password"))
             credentials = HTTPAuthorizationCredentials(scheme="Bearer", credentials=result["access_token"])
             authorized = require_admin(local_request, credentials)
 
-        self.assertEqual(authorized["role"], "admin")
-        self.assertEqual(authorized["email"], "admin@example.test")
+        self.assertEqual(authorized["role"], "owner")
+        self.assertEqual(authorized["email"], "owner@example.test")
 
     def test_admin_routes_require_the_admin_role_dependency(self):
         from app.main import app, require_admin
@@ -185,6 +182,9 @@ class AuthServiceTests(unittest.TestCase):
             "/api/admin/orders/{order_id}/status",
             "/api/admin/reports/sales.csv",
             "/api/admin/campaigns/{campaign_id}/run",
+            "/api/admin/campaigns/target-preview",
+            "/api/admin/campaigns/target-run",
+            "/api/admin/campaigns/send-log",
         }
         routes = {route.path: route for route in app.routes if getattr(route, "path", None) in admin_paths}
         self.assertEqual(set(routes), admin_paths)
@@ -192,19 +192,36 @@ class AuthServiceTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertIn(require_admin, {dependency.call for dependency in route.dependant.dependencies})
 
-    def test_customer_access_requires_login_and_ownership_outside_demo_mode(self):
+        demo_routes = [route for route in app.routes if getattr(route, "path", "").startswith("/api/admin/demo/")]
+        self.assertEqual(len(demo_routes), 10)
+        for route in demo_routes:
+            with self.subTest(path=route.path, methods=route.methods):
+                self.assertIn(require_admin, {dependency.call for dependency in route.dependant.dependencies})
+
+    def test_configured_admin_login_logout_and_session_invalidation(self):
         from unittest.mock import patch
+        from fastapi import HTTPException
+        from fastapi.security import HTTPAuthorizationCredentials
         from app import main
+        from app.main import LoginRequest
 
-        with patch.object(main.settings, "demo_mode", False):
-            with self.assertRaises(HTTPException) as missing:
-                main.require_customer_access("customer-a", None)
-            self.assertEqual(missing.exception.status_code, 401)
-            with self.assertRaises(HTTPException) as other_customer:
-                main.require_customer_access("customer-a", {"id": "customer-b", "role": "customer"})
-            self.assertEqual(other_customer.exception.status_code, 403)
-            main.require_customer_access("customer-a", {"id": "customer-a", "role": "customer"})
-
+        self.auth.initialize_admin("configured@example.test", "a-long-admin-password")
+        with patch.object(main, "auth_service", self.auth), \
+                patch.object(main, "data_store", self.store), \
+                patch.object(main.settings, "admin_email", "configured@example.test"), \
+                patch.object(main.settings, "local_admin_mode", False):
+            with self.assertRaises(HTTPException) as wrong_email:
+                main.admin_login(LoginRequest(email="other@example.test", password="a-long-admin-password"))
+            self.assertEqual(wrong_email.exception.status_code, 401)
+            with self.assertRaises(HTTPException) as wrong_password:
+                main.admin_login(LoginRequest(email="configured@example.test", password="wrong-password"))
+            self.assertEqual(wrong_password.exception.status_code, 401)
+            session = main.admin_login(LoginRequest(email="configured@example.test", password="a-long-admin-password"))
+            self.assertEqual(session["user"]["role"], "admin")
+            user = self.auth.authenticate_token(session["access_token"])
+            main.logout_admin(user)
+            with self.assertRaises(AuthError):
+                self.auth.authenticate_token(session["access_token"])
 
 if __name__ == "__main__":
     unittest.main()

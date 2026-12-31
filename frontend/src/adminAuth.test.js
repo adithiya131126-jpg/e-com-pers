@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { signInAdmin } from './adminAuth.js'
 
-test('admin sign in posts credentials only to backend and returns an admin token', async () => {
+test('admin sign in posts credentials only to backend and returns a token', async () => {
   let request
   const result = await signInAdmin({
     apiUrl: 'http://localhost:8000',
@@ -17,7 +17,7 @@ test('admin sign in posts credentials only to backend and returns an admin token
     },
   })
 
-  assert.equal(request.url, 'http://localhost:8000/api/admin/auth/login')
+  assert.equal(request.url, 'http://localhost:8000/api/admin/login')
   assert.equal(request.options.method, 'POST')
   assert.deepEqual(JSON.parse(request.options.body), {
     email: 'admin@example.test', password: 'dummy-test-password',
@@ -25,7 +25,7 @@ test('admin sign in posts credentials only to backend and returns an admin token
   assert.equal(result.access_token, 'test-token')
 })
 
-test('customer account cannot open the admin dashboard', async () => {
+test('non-admin account cannot open the dashboard', async () => {
   await assert.rejects(
     signInAdmin({
       apiUrl: 'http://localhost:8000', email: 'customer@example.test', password: 'dummy-test-password',
@@ -34,8 +34,15 @@ test('customer account cannot open the admin dashboard', async () => {
         json: async () => ({ access_token: 'customer-token', user: { role: 'customer' } }),
       }),
     }),
-    /does not have admin permissions/,
+    /configured STREETLANE administrator/,
   )
+})
+
+test('owner account cannot sign in to the single-admin dashboard', async () => {
+  await assert.rejects(signInAdmin({
+    apiUrl: '', email: 'owner@example.test', password: 'dummy-test-password',
+    fetchImpl: async () => ({ ok: true, json: async () => ({ access_token: 'owner-token', user: { role: 'owner' } }) }),
+  }), /configured STREETLANE administrator/)
 })
 
 test('login failures show the backend authentication message', async () => {
@@ -67,9 +74,9 @@ test('missing admin account message is shown clearly', async () => {
       apiUrl: 'http://localhost:8000', email: 'missing@example.test', password: 'dummy-test-password',
       fetchImpl: async () => ({
         ok: false,
-        json: async () => ({ detail: 'Admin account not found. Run backend/reset_admin.py to create it.' }),
+        json: async () => ({ detail: 'Workspace owner account not found. Register a business workspace first.' }),
       }),
     }),
-    /Admin account not found/,
+    /Workspace owner account not found/,
   )
 })

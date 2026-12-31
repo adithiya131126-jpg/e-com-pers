@@ -8,8 +8,9 @@ from pathlib import Path
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import sessionmaker
 
-from app.models import Base, Order, OrderItem, Product, User, Wishlist
+from app.models import Base, Order, OrderItem, Product, Shop, Tenant, User, Wishlist
 from app.postgres_store import SQLAlchemyDataStore
+from app.tenancy import reset_scope, set_scope
 from migrate_json_to_postgres import backup_json_data
 
 
@@ -36,6 +37,82 @@ class PostgresStoreTests(unittest.TestCase):
             "recommendations", "campaigns", "campaign_logs", "marketing_consents", "payments",
         }
         self.assertTrue(expected.issubset(set(Base.metadata.tables)))
+
+    def test_collection_documents_are_scoped_by_tenant_and_shop(self):
+        token_a = set_scope("tenant-a", "shop-a")
+        try:
+            self.store.write_collection("events", [{"id": "same-event", "event_type": "view"}])
+        finally:
+            reset_scope(token_a)
+        token_b = set_scope("tenant-b", "shop-b")
+        try:
+            self.store.write_collection("events", [{"id": "same-event", "event_type": "purchase"}])
+            self.assertEqual(self.store.read_collection("events")[0]["event_type"], "purchase")
+        finally:
+            reset_scope(token_b)
+        token_a = set_scope("tenant-a")
+        try:
+            self.assertEqual(self.store.read_collection("events")[0]["event_type"], "view")
+        finally:
+            reset_scope(token_a)
+        self.assertEqual(len(self.store.read_collection("events")), 2)
+
+    def test_shop_event_insert_is_idempotent_and_purchase_update_is_atomic_and_scoped(self):
+        with self.sessions.begin() as session:
+            session.add_all([
+                Tenant(id="tenant-a", name="A"), Tenant(id="tenant-b", name="B"),
+                Shop(tenant_id="tenant-a", id="shop-a", name="A shop"),
+                Shop(tenant_id="tenant-b", id="shop-b", name="B shop"),
+            ])
+        event = {"id": "shop:event-1", "customer_id": "customer-a", "product_id": "p1", "event_type": "purchase"}
+        line = {
+            "order_id": "order-a", "customer_id": "customer-a", "currency": "INR",
+            "created_at": "2026-12-30T00:00:00+00:00", "purchase_event_id": "event-1",
+            "product_id": "p1", "product_name": "Sneaker", "unit_price": 25, "quantity": 2,
+        }
+        product_update = {"id": "p1", "name": "Sneaker", "price": 25, "stock": 8}
+        token = set_scope("tenant-a", "shop-a")
+        try:
+            self.assertTrue(self.store.insert_shop_integration_event(event, line, product_update))
+            self.assertFalse(self.store.insert_shop_integration_event(event, line, product_update))
+            self.assertEqual(self.store.read_collection("events"), [{**event, "tenant_id": "tenant-a", "shop_id": "shop-a"}])
+            self.assertEqual(self.store.read_collection("orders")[0]["total"], 50)
+            self.assertEqual(len(self.store.read_collection("orders")[0]["items"]), 1)
+            self.assertEqual(self.store.read_collection("products")[0]["stock"], 8)
+        finally:
+            reset_scope(token)
+        token = set_scope("tenant-b", "shop-b")
+        try:
+            self.assertTrue(self.store.insert_shop_integration_event(event))
+            self.assertEqual(len(self.store.read_collection("events")), 1)
+        finally:
+            reset_scope(token)
+
+    def test_shop_customer_and_product_upserts_are_scoped_and_repeatable(self):
+        with self.sessions.begin() as session:
+            session.add_all([
+                Tenant(id="tenant-a", name="A"), Tenant(id="tenant-b", name="B"),
+                Shop(tenant_id="tenant-a", id="shop-a", name="A shop"),
+                Shop(tenant_id="tenant-b", id="shop-b", name="B shop"),
+            ])
+        token = set_scope("tenant-a", "shop-a")
+        try:
+            self.assertTrue(self.store.upsert_shop_document("users", {"id": "customer-a", "email": "shared@example.test", "name": "One", "role": "customer"}))
+            self.assertFalse(self.store.upsert_shop_document("users", {"id": "customer-a", "email": "shared@example.test", "name": "Updated", "role": "customer"}))
+            with self.assertRaisesRegex(ValueError, "already assigned"):
+                self.store.upsert_shop_document("users", {"id": "customer-other", "email": "shared@example.test", "name": "Other", "role": "customer"})
+            self.assertTrue(self.store.upsert_shop_document("products", {"id": "p1", "name": "First", "price": 10}))
+            self.assertFalse(self.store.upsert_shop_document("products", {"id": "p1", "name": "Updated", "price": 15}))
+            self.assertEqual(self.store.read_collection("users")[0]["name"], "Updated")
+            self.assertEqual(self.store.read_collection("products")[0]["price"], 15)
+        finally:
+            reset_scope(token)
+        token = set_scope("tenant-b", "shop-b")
+        try:
+            self.assertTrue(self.store.upsert_shop_document("users", {"id": "customer-b", "email": "shared@example.test", "name": "Other tenant", "role": "customer"}))
+            self.assertEqual([row["id"] for row in self.store.read_collection("users")], ["customer-b"])
+        finally:
+            reset_scope(token)
 
     def test_json_backup_copies_data_without_modifying_the_source(self):
         with tempfile.TemporaryDirectory() as directory:

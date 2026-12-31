@@ -3,7 +3,7 @@
 import math
 from datetime import datetime, timezone
 
-EVENT_WEIGHTS = {"view": 1.0, "wishlist_add": 1.8, "add_to_cart": 2.0, "purchase": 3.0}
+EVENT_WEIGHTS = {"view": 1.0, "product_view": 1.0, "click": 1.2, "product_click": 1.2, "product_search": 1.35, "wishlist_add": 1.8, "add_to_cart": 2.0, "cart_abandonment": 1.5, "purchase": 3.0}
 
 
 def _cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:

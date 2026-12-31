@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { adminHeaders, discoverAdminAccess, LOCAL_ADMIN_ACCESS } from './adminApi.js'
+import { adminHeaders, discoverAdminAccess } from './adminApi.js'
 
-test('local access mode is discovered without asking for admin credentials', async () => {
+test('a missing session cannot discover admin access', async () => {
   let request
   const mode = await discoverAdminAccess({
     apiUrl: 'http://localhost:8000',
@@ -12,16 +12,21 @@ test('local access mode is discovered without asking for admin credentials', asy
     },
   })
 
-  assert.equal(request, 'http://localhost:8000/api/admin/access-mode')
-  assert.equal(mode, LOCAL_ADMIN_ACCESS)
+  assert.equal(request, undefined)
+  assert.equal(mode, '')
   assert.deepEqual(adminHeaders(mode), {})
 })
 
-test('production access mode keeps the admin sign-in flow', async () => {
+test('signed admin sessions become bearer authorization headers', async () => {
+  globalThis.localStorage = { getItem: () => 'saved-token', removeItem: () => {} }
+  let request
   const mode = await discoverAdminAccess({
     apiUrl: 'https://shop.example.test',
-    fetchImpl: async () => ({ ok: true, json: async () => ({ local_admin: false }) }),
+    fetchImpl: async (url, options) => { request = { url, options }; return { ok: true, json: async () => ({ role: 'admin' }) } },
   })
-  assert.equal(mode, '')
+  assert.equal(request.url, 'https://shop.example.test/api/auth/me')
+  assert.equal(request.options.headers.Authorization, 'Bearer saved-token')
+  assert.equal(mode, 'saved-token')
   assert.deepEqual(adminHeaders('signed-token'), { Authorization: 'Bearer signed-token' })
+  delete globalThis.localStorage
 })

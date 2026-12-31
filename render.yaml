@@ -2,16 +2,18 @@ services:
   - type: web
     name: streetlane-api
     runtime: python
-    plan: free
+    # Free web services are not suitable for production and discard local files.
+    # This declares a paid-capable plan but does not provision anything by itself.
+    plan: starter
     rootDir: backend
     buildCommand: pip install -r requirements.txt
     preDeployCommand: alembic upgrade head
-    startCommand: sh ./start.sh
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips=* --no-access-log
     healthCheckPath: /api/health
     autoDeployTrigger: off
     envVars:
       - key: PYTHON_VERSION
-        value: "3.14"
+        value: "3.12.16"
       - key: APP_ENV
         value: production
       - key: DATA_BACKEND
@@ -26,21 +28,21 @@ services:
         value: "true"
       - key: ALLOW_LIVE_CAMPAIGNS
         value: "false"
+      - key: CAMPAIGN_FREQUENCY_CAP_COUNT
+        value: "1"
+      - key: CAMPAIGN_FREQUENCY_CAP_HOURS
+        value: "24"
       - key: DATABASE_URL
         sync: false
       - key: JWT_SECRET_KEY
         sync: false
-      - key: ADMIN_EMAIL
-        sync: false
-      - key: ADMIN_PASSWORD
-        sync: false
       - key: FRONTEND_SITE_URL
         sync: false
+      - key: PUBLIC_API_URL
+        sync: false
+      - key: AUTH_EMAIL_ENABLED
+        value: "false"
+      - key: EMAIL_VERIFICATION_REQUIRED
+        value: "false"
       - key: CORS_ORIGINS
-        sync: false
-      - key: GMAIL_ADDRESS
-        sync: false
-      - key: GMAIL_APP_PASSWORD
-        sync: false
-      - key: TEST_EMAIL
         sync: false

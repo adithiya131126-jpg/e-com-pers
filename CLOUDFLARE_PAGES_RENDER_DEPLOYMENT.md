@@ -1,30 +1,30 @@
-# Cloudflare Pages + Render Deployment Guide
+﻿# Cloudflare Pages + Render Deployment Guide
 
 ## Architecture
 
 - **Frontend**: Cloudflare Pages (React/Vite SPA)
-- **Backend**: Render free web service (FastAPI)
-- **Database**: Render PostgreSQL (free tier)
-- **No paid resources required.**
+- **Backend**: Render web service (FastAPI)
+- **Database**: an existing managed PostgreSQL instance, connected through `DATABASE_URL`
+- This guide documents configuration only; it does not create provider resources or deploy the application.
 
-## Backend — Render
+## Backend â€” Render
 
 ### Service Settings
 
 | Setting | Value |
 |---|---|
 | Root directory | `backend` |
-| Runtime | Python 3.14 |
+| Runtime | Python 3.12.16 |
 | Build command | `pip install -r requirements.txt` |
-| Pre-deploy command | *(none — handled by start.sh)* |
-| Start command | `sh ./start.sh` |
+| Pre-deploy command | `alembic upgrade head` |
+| Start command | Uvicorn command from `render.yaml` |
 | Health check path | `/api/health` |
 
 The `render.yaml` blueprint defines the service. Database URL is set manually in the Render dashboard (`DATABASE_URL` env var, `sync: false`).
 
 ### Migration-Before-Start Strategy
 
-Render Free tier does not support `preDeployCommand`. The `start.sh` script runs `alembic upgrade head` before starting Uvicorn. If migrations fail, the service will not start.
+The Blueprint runs Alembic in its pre-deploy command. Migrations are not run independently by each application instance at startup.
 
 ### Required Environment Variables (Render Dashboard)
 
@@ -51,7 +51,7 @@ LOG_LEVEL=INFO
 
 `CORS_ORIGINS` must exactly match `FRONTEND_SITE_URL` (one origin, no trailing slash). The backend validates this in production.
 
-## Frontend — Cloudflare Pages
+## Frontend â€” Cloudflare Pages
 
 ### Dashboard Settings
 
@@ -84,16 +84,16 @@ This is copied into `dist/` by Vite and ensures client-side routes (including `/
 
 ## Post-Deploy Verification
 
-1. Visit `https://<your-project>.pages.dev` — frontend loads.
-2. Visit `https://<your-project>.pages.dev/admin` — refresh works (SPA fallback).
+1. Visit `https://<your-project>.pages.dev` â€” frontend loads.
+2. Visit `https://<your-project>.pages.dev/customers` â€” refresh works (SPA fallback).
 3. Check Render logs for migration success and Uvicorn startup.
-4. `curl https://<your-backend>.onrender.com/api/health` — returns 200.
+4. `curl https://<your-backend>.onrender.com/api/health` â€” returns 200.
 5. Admin login works; customer accounts cannot access admin.
 6. Campaign test mode is on (`CAMPAIGN_TEST_MODE=true`, `ALLOW_LIVE_CAMPAIGNS=false`).
 
 ## Notes
 
 - No Cloudflare Workers or Python backend is used.
-- Cloudflare Pages free tier is sufficient for this SPA.
+- Review current provider plan limits and pricing before provisioning any service.
 - Secrets are set only in Render/Cloudflare dashboards; never committed.
 - `NETLIFY_SITE_URL` is still read by config.py as a deprecated alias; `FRONTEND_SITE_URL` takes precedence.

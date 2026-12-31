@@ -1,0 +1,9 @@
+order_id,customer_id,product_id,quantity,unit_price,ordered_at,status,currency
+sample-csv-o001,sample-csv-c001,sample-csv-p001,2,499,2026-11-20T10:15:00Z,completed,INR
+sample-csv-o002,sample-csv-c001,sample-csv-p002,1,649,2026-12-10T09:00:00Z,completed,INR
+sample-csv-o003,sample-csv-c002,sample-csv-p003,1,2499,2026-08-02T16:30:00Z,completed,INR
+sample-csv-o004,sample-csv-c002,sample-csv-p004,1,1899,2026-12-17T12:20:00Z,completed,INR
+sample-csv-o005,sample-csv-c003,sample-csv-p005,1,1299,2026-12-01T08:45:00Z,completed,INR
+sample-csv-o006,sample-csv-c003,sample-csv-p006,2,899,2026-12-14T14:10:00Z,completed,INR
+sample-csv-o007,sample-csv-c004,sample-csv-p007,1,2199,2026-05-12T11:00:00Z,completed,INR
+sample-csv-o008,sample-csv-c004,sample-csv-p008,1,599,2026-05-12T11:00:00Z,completed,INR

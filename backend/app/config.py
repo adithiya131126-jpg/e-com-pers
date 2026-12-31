@@ -1,6 +1,7 @@
 """Application settings loaded from environment variables or a local .env."""
 
 from pathlib import Path
+import secrets
 from pydantic import Field
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -35,6 +36,7 @@ class Settings(BaseSettings):
     data_dir: Path = Path(__file__).resolve().parents[1] / "data"
     database_url: str = ""
     jwt_secret_key: str = ""
+    shop_api_key: str = ""
     jwt_access_token_minutes: int = Field(default=60, ge=5, le=1440)
     admin_email: str = ""
     admin_password: str = ""
@@ -44,6 +46,9 @@ class Settings(BaseSettings):
     local_admin_mode: bool | None = None
     cors_origins: str = ""
     frontend_site_url: str = ""
+    public_api_url: str = ""
+    auth_email_enabled: bool = False
+    email_verification_required: bool = False
     # Deprecated: kept for backward compatibility with existing Render dashboard settings.
     # FRONTEND_SITE_URL takes precedence when both are set.
     netlify_site_url: str = ""
@@ -60,6 +65,28 @@ class Settings(BaseSettings):
     campaign_schedule_hours: int = Field(default=24, ge=1)
     campaign_abandoned_hours: int = Field(default=24, ge=1)
     campaign_inactive_days: int = Field(default=30, ge=1)
+    campaign_frequency_cap_count: int = Field(default=1, ge=1, le=100)
+    campaign_frequency_cap_hours: int = Field(default=24, ge=1, le=8760)
+    # Authorized public product discovery providers. Secrets remain server-side.
+    amazon_creators_client_id: str = ""
+    amazon_creators_client_secret: str = ""
+    amazon_creators_version: str = ""
+    amazon_partner_tag: str = ""
+    amazon_marketplace: str = "www.amazon.in"
+    flipkart_affiliate_id: str = ""
+    flipkart_affiliate_token: str = ""
+    ebay_client_id: str = ""
+    ebay_client_secret: str = ""
+    ebay_marketplace_id: str = "EBAY_US"
+    ebay_sandbox: bool = True
+    shopify_store_domain: str = ""
+    shopify_storefront_token: str = ""
+    shopify_api_version: str = "2026-04"
+    shopify_client_id: str = ""
+    shopify_client_secret: str = ""
+    shopify_oauth_scopes: str = "unauthenticated_read_product_listings"
+    shopify_redirect_uri: str = ""
+    shopify_token_encryption_key: str = ""
 
     @property
     def cors_origin_list(self) -> list[str]:
@@ -78,8 +105,6 @@ class Settings(BaseSettings):
             raise RuntimeError("LOCAL_ADMIN_MODE must be false in production.")
         if len(self.jwt_secret_key) < 32:
             raise RuntimeError("JWT_SECRET_KEY must contain at least 32 characters in production.")
-        if not self.admin_email or not self.admin_password:
-            raise RuntimeError("ADMIN_EMAIL and ADMIN_PASSWORD must be configured in production.")
         if self.data_backend.lower() != "postgres":
             raise RuntimeError("DATA_BACKEND must be postgres in production.")
         if not self.database_url:
@@ -97,12 +122,18 @@ class Settings(BaseSettings):
         netlify_origin = self.netlify_site_url.strip().rstrip("/")
         if netlify_origin and self.cors_origin_list != [netlify_origin]:
             raise RuntimeError("Production CORS_ORIGINS must exactly match NETLIFY_SITE_URL.")
-        frontend_origin = self.frontend_site_url.strip().rstrip("/")
+        frontend_origin = self.frontend_site_url.strip().rstrip("/") or netlify_origin
         effective_origin = frontend_origin or netlify_origin
         if effective_origin and self.cors_origin_list != [effective_origin]:
             raise RuntimeError("Production CORS_ORIGINS must exactly match FRONTEND_SITE_URL.")
-        if not self.campaign_test_mode and not self.allow_live_campaigns:
-            raise RuntimeError("Live campaign delivery requires ALLOW_LIVE_CAMPAIGNS=true after production email verification.")
+        if not self.campaign_test_mode or self.allow_live_campaigns:
+            raise RuntimeError("Campaign delivery must remain disabled: set CAMPAIGN_TEST_MODE=true and ALLOW_LIVE_CAMPAIGNS=false.")
+        if not self.public_api_url.strip().startswith("https://"):
+            raise RuntimeError("PUBLIC_API_URL must be configured with the HTTPS API origin in production.")
+        if not (self.frontend_site_url.strip() or self.netlify_site_url.strip()).startswith("https://"):
+            raise RuntimeError("FRONTEND_SITE_URL must be configured with the HTTPS frontend origin for account links.")
+        if self.auth_email_enabled or self.email_verification_required:
+            raise RuntimeError("Account email and verification must remain disabled because outbound email is prohibited.")
 
     @field_validator("gmail_app_password", mode="before")
     @classmethod
@@ -117,3 +148,7 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+if settings.app_env.strip().lower() != "production" and not settings.jwt_secret_key:
+    # A process-local secret keeps local workspace registration usable by default.
+    # Production validation still requires an explicitly configured stable secret.
+    settings.jwt_secret_key = secrets.token_urlsafe(48)

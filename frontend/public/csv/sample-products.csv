@@ -1,0 +1,9 @@
+id,name,category,subcategory,price,description,tags,stock,image_url
+sample-csv-p001,Daily Hydration Serum,Beauty,Skincare,499,Lightweight hydrating face serum,"hydration|serum|skin",80,
+sample-csv-p002,Calm Night Moisturiser,Beauty,Skincare,649,Overnight moisturiser for dry skin,"hydration|night|skin",45,
+sample-csv-p003,Wireless Studio Earbuds,Electronics,Audio,2499,Compact wireless earbuds with clear sound,"wireless|audio|travel",35,
+sample-csv-p004,Portable Bluetooth Speaker,Electronics,Audio,1899,Small speaker for home and travel,"wireless|audio|portable",28,
+sample-csv-p005,Soft Cotton Throw,Home,Textiles,1299,Textured cotton throw for relaxed spaces,"cotton|home|comfort",20,
+sample-csv-p006,Clay Table Vase,Home,Decor,899,Hand-finished neutral ceramic vase,"ceramic|home|decor",16,
+sample-csv-p007,Trail Daypack,Outdoors,Bags,2199,Lightweight daypack for day hikes,"hiking|travel|outdoors",24,
+sample-csv-p008,Grip Training Bottle,Fitness,Accessories,599,Durable bottle for training sessions,"fitness|training|bottle",60,

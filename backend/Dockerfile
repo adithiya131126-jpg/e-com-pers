@@ -9,4 +9,4 @@ COPY alembic ./alembic
 COPY migrate_json_to_postgres.py ./migrate_json_to_postgres.py
 COPY sample_data ./sample_data
 EXPOSE 8000
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]

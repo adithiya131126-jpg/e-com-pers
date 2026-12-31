@@ -1,0 +1,5 @@
+id,name,email,city,interests,is_inactive
+sample-csv-c001,Asha Rao,asha.rao@example.com,Bengaluru,"skin care|wellness",false
+sample-csv-c002,Dev Mehta,dev.mehta@example.com,Mumbai,"electronics|audio",false
+sample-csv-c003,Leena Das,leena.das@example.com,Kolkata,"home|decor",false
+sample-csv-c004,Kabir Shah,kabir.shah@example.com,Delhi,"fitness|outdoors",true

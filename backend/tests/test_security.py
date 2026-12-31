@@ -23,11 +23,12 @@ class RateLimitTests(unittest.TestCase):
         from app.main import app, limit_auth_login, limit_auth_register, limit_campaign_run, limit_campaign_send
 
         required = {
-            "/api/auth/login": limit_auth_login,
-            "/api/auth/register": limit_auth_register,
+            "/api/tenants/login": limit_auth_login,
+            "/api/tenants/register": limit_auth_register,
             "/api/admin/campaigns/test-email": limit_campaign_send,
             "/api/admin/campaigns/manual-test-email": limit_campaign_send,
             "/api/admin/campaigns/{campaign_id}/run": limit_campaign_run,
+            "/api/admin/campaigns/target-run": limit_campaign_run,
         }
         routes = {route.path: route for route in app.routes if getattr(route, "path", None) in required}
         self.assertEqual(set(routes), set(required))

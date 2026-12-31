@@ -1,4 +1,4 @@
-services:
+﻿services:
   postgres:
     image: postgres:16-alpine
     profiles: ["postgres"]
@@ -27,9 +27,6 @@ services:
       DEMO_MODE: ${DEMO_MODE:-true}
       LOCAL_ADMIN_MODE: ${LOCAL_ADMIN_MODE:-false}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
-      GMAIL_ADDRESS: ${GMAIL_ADDRESS:-}
-      GMAIL_APP_PASSWORD: ${GMAIL_APP_PASSWORD:-}
-      TEST_EMAIL: ${TEST_EMAIL:-}
       CAMPAIGN_TEST_MODE: ${CAMPAIGN_TEST_MODE:-true}
       CAMPAIGN_SCHEDULE_HOURS: ${CAMPAIGN_SCHEDULE_HOURS:-24}
       CAMPAIGN_ABANDONED_HOURS: ${CAMPAIGN_ABANDONED_HOURS:-24}
