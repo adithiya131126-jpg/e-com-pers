@@ -188,3 +188,4 @@ Authorized marketplace discovery is now available through server-side adapters f
 
 Campaign Management supports owner-only draft creation, audience selection, optional simulation scheduling metadata, content preview, and audience simulation. Email and SMS delivery, scheduled sends, test sends, and retries are disabled. Campaign simulations show zero sends and leave engagement metrics unavailable.
 # E-COM
+# e-com-pers
