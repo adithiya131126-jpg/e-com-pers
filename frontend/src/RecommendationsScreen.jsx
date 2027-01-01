@@ -1,3 +1,4 @@
+import { sessionFetch } from './api.js'
 import { useEffect, useState } from 'react'
 import { adminHeaders, discoverAdminAccess } from './adminApi.js'
 import { fetchDemoRecommendations } from './discoveryApi.js'
@@ -19,7 +20,7 @@ export default function RecommendationsScreen() {
   useEffect(() => {
     if (!token) return
     setLoading(true)
-    fetch(`${apiUrl}/api/admin/recommendations/evaluation`, { headers: adminHeaders(token) })
+    sessionFetch(`${apiUrl}/api/admin/recommendations/evaluation`, { headers: adminHeaders(token) })
       .then(async (response) => { const result = await response.json().catch(() => ({})); if (!response.ok) throw new Error(result.detail || 'Recommendation metrics could not be loaded.'); return result })
       .then(setData).catch((requestError) => setError(requestError.message)).finally(() => setLoading(false))
   }, [token])

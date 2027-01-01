@@ -43,7 +43,7 @@ if "!FRONTEND_READY!"=="0" (
     exit /b 1
   )
   echo Starting Vite frontend on 127.0.0.1:5173.
-  start "STREETLANE Frontend - 5173" /D "%CD%\frontend" cmd /k "set VITE_API_URL=http://127.0.0.1:8001&&npm.cmd run dev -- --host 127.0.0.1 --port 5173 --strictPort"
+  start "STREETLANE Frontend - 5173" /D "%CD%\frontend" cmd /k "set VITE_API_URL=&&npm.cmd run dev -- --host 127.0.0.1 --port 5173 --strictPort"
   for /l %%I in (1,1,30) do (
     if "!FRONTEND_READY!"=="0" (
       call :check_frontend
@@ -64,12 +64,12 @@ start "" http://localhost:5173/
 exit /b 0
 
 :check_backend
-powershell.exe -NoProfile -Command "try { $health = Invoke-RestMethod -TimeoutSec 2 -Uri 'http://127.0.0.1:8001/api/health'; $providers = Invoke-RestMethod -TimeoutSec 2 -Uri 'http://127.0.0.1:8001/api/public/providers'; $access = Invoke-RestMethod -TimeoutSec 2 -Uri 'http://127.0.0.1:8001/api/admin/access-mode'; $names = @($providers.providers | ForEach-Object { $_.provider }); if ($health.status -eq 'ok' -and $health.data_backend -eq 'json' -and $names -contains 'Amazon' -and $names -contains 'Shopify' -and -not $access.local_admin) { exit 0 } } catch {}; exit 1" >nul 2>nul
+powershell.exe -NoProfile -Command "try { $healthResp = Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 -Uri 'http://127.0.0.1:8001/api/health' -Headers @{ Origin = 'http://localhost:5173' }; $health = $healthResp.Content | ConvertFrom-Json; $allowCreds = $healthResp.Headers['Access-Control-Allow-Credentials']; $providers = Invoke-RestMethod -TimeoutSec 2 -Uri 'http://127.0.0.1:8001/api/public/providers'; $access = Invoke-RestMethod -TimeoutSec 2 -Uri 'http://127.0.0.1:8001/api/admin/access-mode'; $names = @($providers.providers | ForEach-Object { $_.provider }); if ($health.status -eq 'ok' -and $health.data_backend -eq 'json' -and $allowCreds -eq 'true' -and $names -contains 'Amazon' -and $names -contains 'Shopify' -and -not $access.local_admin) { exit 0 } } catch {}; exit 1" >nul 2>nul
 if not errorlevel 1 set "BACKEND_READY=1"
 exit /b 0
 
 :check_frontend
-powershell.exe -NoProfile -Command "try { $vite = Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 -Uri 'http://127.0.0.1:5173/@vite/client'; $app = Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 -Uri 'http://127.0.0.1:5173/src/App.jsx'; if ($vite.StatusCode -eq 200 -and $app.StatusCode -eq 200 -and $app.Content.Contains('ProductDiscoveryScreen') -and $app.Content.Contains('ShopConnectionsScreen')) { exit 0 } } catch {}; exit 1" >nul 2>nul
+powershell.exe -NoProfile -Command "try { $vite = Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 -Uri 'http://127.0.0.1:5173/@vite/client'; $app = Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 -Uri 'http://127.0.0.1:5173/src/App.jsx'; $proxy = Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 -Uri 'http://127.0.0.1:5173/api/health'; if ($vite.StatusCode -eq 200 -and $app.StatusCode -eq 200 -and $proxy.StatusCode -eq 200 -and $app.Content.Contains('ProductDiscoveryScreen') -and $app.Content.Contains('ShopConnectionsScreen')) { exit 0 } } catch {}; exit 1" >nul 2>nul
 if not errorlevel 1 set "FRONTEND_READY=1"
 exit /b 0
 

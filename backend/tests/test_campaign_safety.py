@@ -91,6 +91,7 @@ class SharedCampaignFrequencyCapTests(unittest.TestCase):
             data_backend="postgres", campaign_test_mode=False,
             gmail_address="sender@example.test", gmail_app_password="abcdefghijklmnop",
             test_email="", public_api_url="", jwt_secret_key="x" * 40,
+            allow_live_campaigns=True,
         )
         cap = SharedCampaignFrequencyCap(self.sessions, 1, 86400)
         manager = EmailCampaignManager(settings, store, cap)
@@ -98,6 +99,7 @@ class SharedCampaignFrequencyCapTests(unittest.TestCase):
         manager._send_email = lambda recipient, _message: delivered.append(recipient)
         candidate = {"customer": {
             "id": "customer-1", "name": "One", "email": "customer@example.test",
+            "marketing_consent": True,
         }, "cart_items": [], "recommendations": []}
 
         scope_token = set_scope("tenant-a")

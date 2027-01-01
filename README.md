@@ -1,10 +1,10 @@
 # AI-Driven Cloud-Based E-Commerce Personalisation and Marketing Automation System
 
-A multi-tenant SaaS platform for e-commerce businesses to connect shops, ingest catalogue/customer/behavior data, analyze customer segments, request product recommendations, and manage lifecycle campaigns. The main frontend is a business dashboard; it does not provide a shopping storefront or checkout.
+A local STREETLANE AI application with public product discovery, separate customer accounts and recommendations, and an authenticated administrator workspace for products, customer records, campaigns, and integrations. Provider products and prices are shown only when returned by configured providers; sample catalogue data is labeled synthetic.
 
 ## Current step
 
-The dashboard includes workspace overview, connected shops and per-shop API key controls, customer profiles, RFM/K-Means and lifecycle cohorts, recommendation evaluation, marketing automation, campaign management, analytics, and API onboarding. JSON is available for local development; PostgreSQL is the intended production data backend. The repository includes no hosted cloud resources.
+Public pages are `/`, `/login`, and `/register`. Customer pages are `/user/dashboard`, `/user/profile`, `/user/recommendations`, `/user/wishlist`, `/user/activity`, and `/user/settings`. Admin sign-in is `/admin/login`; the authenticated workspace is under `/admin/`.
 
 ## Database and accounts
 
@@ -14,7 +14,7 @@ Set `DATA_BACKEND=postgres`, `DATABASE_URL`, and `POSTGRES_PASSWORD` in the proj
 
 Business owners register a tenant workspace at `POST /api/tenants/register`, sign in at `POST /api/tenants/login`, and inspect the current account at `GET /api/auth/me`. Workspace APIs require a signed bearer token; tenant scope is established from the verified account. Production must use a random `JWT_SECRET_KEY` of at least 32 characters. Passwords are stored as Argon2 hashes. Access tokens stay in frontend memory and are not persisted in browser storage.
 
-Local development enables `LOCAL_ADMIN_MODE` by default, and `start.bat` explicitly enables it. Admin APIs skip JWT only when the backend sees both a loopback client address and a localhost/loopback Host. Production startup rejects this setting, and production requests always require a valid admin JWT. To start the backend manually on Windows, set `$env:LOCAL_ADMIN_MODE = 'true'` before launching Uvicorn.
+The local `start.bat` flow uses the configured administrator account and bearer-token authorization. It keeps `LOCAL_ADMIN_MODE=false`; admin APIs require an authenticated administrator token. The admin account bootstrap never replaces an existing account or password.
 
 If `JWT_SECRET_KEY` is unset in development, the backend generates a random process-local signing secret so workspace registration works without printing or saving a key. Set a persistent secret in `.env` if you need tokens to remain valid across backend restarts. Production requires an explicitly configured secret.
 
@@ -57,30 +57,16 @@ From this project folder, create a local environment file:
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-Start the API in one terminal:
+To start the existing local JSON application, run this from the project root:
 
 ```powershell
-cd backend
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -r requirements-dev.txt
-python seed_data.py
-uvicorn app.main:app --reload
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+.\start.bat
 ```
 
-The seed command creates 100 products, 50 customers, view/cart/purchase history, and open carts for abandoned-cart demos. It stops if those local collections already contain data. Use `python seed_data.py --force` when you intentionally want to replace them. This also replaces existing local activity and carts.
+`start.bat` reuses or starts the API on `127.0.0.1:8001`, starts Vite on `127.0.0.1:5173`, and opens the browser. Existing backend JSON files are used; startup does not reset or seed them. The frontend proxies `/api/` to port 8001, so local account requests are same-origin in the browser.
 
-Start the frontend in a second terminal:
-
-```powershell
-cd frontend
-npm.cmd install
-npm.cmd run dev
-```
-
-Open <http://localhost:5173> for the STREETLANE AI dashboard. The API and health endpoint are at <http://localhost:8001> and <http://localhost:8001/api/health>; API docs are at <http://localhost:8001/docs>.
-
-On Windows, start both services with `start.bat` from this project folder. It enables authentication-free dashboard access only for local loopback requests, uses the existing backend virtual environment, and opens separate terminal windows for the API and frontend. Open `/` to use the SaaS dashboard. Register a workspace from **Connected Shops** to create a tenant owner account.
+Open <http://localhost:5173/>. The API health endpoint is <http://localhost:8001/api/health>, and API docs are <http://localhost:8001/docs>. Customer registration and login are at `/register` and `/login`; the admin uses `/admin/login`.
 
 When starting Uvicorn manually for local development, explicitly enable the same local-only mode in that terminal:
 
@@ -118,7 +104,7 @@ CAMPAIGN_ABANDONED_HOURS=24
 CAMPAIGN_INACTIVE_DAYS=30
 ```
 
-Campaign previews and owner-triggered simulations are managed from **Campaign Management**. Campaigns remain in simulation mode. Email and SMS delivery is disabled by policy, including test messages; no SMTP connection is opened. Scheduled campaign jobs may record simulations but cannot deliver messages or retry delivery.
+Campaign drafts, audience previews, and simulations are managed from **Campaign Management**. Simulation is the default. Admins can test secure SMTP connectivity without sending a message, and can separately request one explicitly confirmed test email to `TEST_EMAIL`. Live campaign delivery is available only after configuring SMTP and setting `CAMPAIGN_TEST_MODE=false` and `ALLOW_LIVE_CAMPAIGNS=true`; the UI then requires typing `SEND`, only permits registered STREETLANE workspace audiences with recorded email consent, and blocks synthetic audiences. Scheduled jobs remain simulations. Delivery logs distinguish accepted, failed, and unknown SMTP outcomes; unknown outcomes require provider-log review before any retry.
 
 Restart the backend after changing `.env` (close and reopen `start.bat`, or restart `uvicorn`). The scheduled campaigns and both **Run now** buttons use the same Gmail settings.
 
@@ -189,3 +175,31 @@ Authorized marketplace discovery is now available through server-side adapters f
 Campaign Management supports owner-only draft creation, audience selection, optional simulation scheduling metadata, content preview, and audience simulation. Email and SMS delivery, scheduled sends, test sends, and retries are disabled. Campaign simulations show zero sends and leave engagement metrics unavailable.
 # E-COM
 # e-com-pers
+# Local STREETLANE setup
+
+Copy the example variables into the project root `.env` only after checking
+the values already in your local file. Keep `.env` private.
+
+- **Flipkart Affiliate:** Set `FLIPKART_AFFILIATE_ID` and
+  `FLIPKART_AFFILIATE_TOKEN` from your approved Affiliate account. The app uses
+  the documented Affiliate API search endpoint and headers; empty credentials
+  report `credentials_missing` and do not block browsing.
+- **Local AI:** Install and start Ollama, pull a model you have room to run,
+  then set `OLLAMA_BASE_URL=http://localhost:11434` and `OLLAMA_MODEL` to that
+  model's exact local tag. The public status endpoint reports unavailable until
+  both the service and model are present. Admin drafting is available at the
+  protected `/api/admin/ai/generate` endpoint.
+- **Customer accounts:** Use `/register` and `/login`. Passwords require at
+  least 12 characters. Existing admin credentials remain in the private root
+  `.env`; use the Admin link from product discovery to open the existing
+  administrator sign-in.
+- **Email:** Set `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM_EMAIL` and TLS mode in
+  `.env`; add username/password when the server requires authentication and
+  set `TEST_EMAIL`. Admin **Settings** shows non-secret status, tests the secure
+  connection without sending, and requires typing `SEND TEST` before a single
+  diagnostic email can be sent to the configured test address. SMTP acceptance
+  is not delivery confirmation. Live campaigns stay disabled by default through
+  `CAMPAIGN_TEST_MODE=true` and `ALLOW_LIVE_CAMPAIGNS=false`.
+
+Start locally with `start.bat`. Open `http://localhost:5173/`; API docs are at
+`http://localhost:8001/docs`.

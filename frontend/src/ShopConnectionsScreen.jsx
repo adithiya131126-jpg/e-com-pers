@@ -1,3 +1,4 @@
+import { sessionFetch } from './api.js'
 import { useEffect, useState } from 'react'
 
 const apiUrl = (import.meta.env.VITE_API_URL ?? '').replace(/\/$/, '')
@@ -6,7 +7,7 @@ const emptyForm = { name: '', platform: 'custom', base_url: '' }
 async function request(path, options = {}) {
   let response
   try {
-    response = await fetch(`${apiUrl}/api/admin/demo/shops${path}`, {
+    response = await sessionFetch(`${apiUrl}/api/admin/demo/shops${path}`, {
       ...options,
       headers: { ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...(options.headers || {}) },
     })

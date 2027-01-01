@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from apscheduler.schedulers.background import BackgroundScheduler
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field
 from app.auth import AuthError, AuthService
 from app.campaign_safety import SharedCampaignFrequencyCap
 from app.campaigns import CAMPAIGNS, EmailCampaignManager
-from app.config import settings
+from app.config import PROJECT_ROOT_ENV_FILE, settings
 from app.data_store import data_store
 from app.recommendations import evaluate_recommendations, frequently_bought_together, recommend_products
 from app.analytics import SEGMENT_GUIDANCE, build_rfm, dashboard_summary, overview_summary, segment_summary
@@ -37,7 +37,9 @@ from app.secure_links import InvalidSignedLink, sign_link, verify_link
 from app.csv_imports import CsvImportError, import_csv
 from app.tenancy import current_scope, reset_scope, set_scope
 from app.models import CampaignDeliveryResolution
-from app.marketplaces import configured_marketplace_service
+from app.marketplaces import ProviderError, configured_marketplace_service
+from app.local_ai import OllamaClient
+from app.smtp_delivery import SMTPDeliveryUnknown, send_message as send_smtp_message, send_test_message, smtp_status, test_connection as test_smtp_connection
 from app.shopify_oauth import ShopifyOAuthError, ShopifyOAuthService
 
 logging.basicConfig(level=getattr(logging, settings.log_level.upper(), logging.INFO), format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -62,6 +64,7 @@ campaign_scheduler = BackgroundScheduler(timezone=timezone.utc)
 shared_campaign_scheduler: SharedCampaignScheduler | None = None
 shopify_oauth_service = ShopifyOAuthService(settings, data_store)
 marketplace_service = configured_marketplace_service(settings, shopify_oauth_service)
+ollama_client = OllamaClient(settings.ollama_base_url, settings.ollama_model)
 
 
 @asynccontextmanager
@@ -94,6 +97,7 @@ app = FastAPI(title="AI E-Commerce Personalisation API", version="0.1.0", lifesp
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origin_list,
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["Authorization", "Content-Type", "X-API-Key"],
 )
@@ -140,9 +144,18 @@ class ManualTestEmailRequest(BaseModel):
     recipient: str
 
 
+class SmtpTestRequest(BaseModel):
+    confirm_send: bool
+
+
 class CampaignTargetRequest(BaseModel):
     target_type: str = Field(pattern="^(segment|rule)$")
     target_id: str = Field(min_length=1, max_length=100)
+
+
+class CampaignTargetSendRequest(CampaignTargetRequest):
+    confirm_send: bool
+    confirmation_text: str = Field(min_length=4, max_length=20)
 
 
 class DemoSearchRequest(BaseModel):
@@ -160,11 +173,45 @@ class CampaignDraftRequest(BaseModel):
     scheduled_at: str | None = Field(default=None, max_length=80)
 
 
+class CampaignDraftSendRequest(BaseModel):
+    confirm_send: bool
+    confirmation_text: str = Field(min_length=4, max_length=20)
+
+
 class RegisterRequest(BaseModel):
     email: str = Field(min_length=3, max_length=320)
     password: str = Field(min_length=1, max_length=256)
     name: str = Field(min_length=1, max_length=160)
     marketing_consent: bool = False
+
+
+class AccountUpdateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=160)
+    interests: list[str] = Field(default_factory=list, max_length=30)
+    marketing_consent: bool = False
+
+
+class AccountActivityRequest(BaseModel):
+    event_type: str = Field(pattern="^(view|search|wishlist_add|wishlist_remove)$")
+    product_id: str | None = Field(default=None, min_length=1, max_length=160)
+    query: str | None = Field(default=None, max_length=160)
+
+
+class AdminUserUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=160)
+    interests: list[str] | None = Field(default=None, max_length=30)
+
+
+class AdminUserStatusRequest(BaseModel):
+    active: bool
+
+
+class OllamaModelRequest(BaseModel):
+    model: str = Field(min_length=1, max_length=160)
+
+
+class AiDiscoveryRequest(BaseModel):
+    query: str = Field(min_length=2, max_length=200)
 
 
 class LoginRequest(BaseModel):
@@ -872,8 +919,16 @@ def issue_account_token(user: dict, purpose: str) -> str:
 
 
 def send_account_email(recipient: str, subject: str, text_body: str) -> bool:
-    logger.info("External account email suppressed purpose=%s", "account-workflow")
-    return False
+    if not settings.auth_email_enabled:
+        logger.info("Account email suppressed because AUTH_EMAIL_ENABLED is false.")
+        return False
+    try:
+        result = send_smtp_message(settings, recipient, subject, text_body)
+        # SMTP acceptance is not proof that the recipient received the message.
+        return result.get("status") == "accepted"
+    except (ValueError, RuntimeError) as error:
+        logger.warning("Account email request was not accepted type=%s", type(error).__name__)
+        return False
 
 
 def account_link_base() -> str:
@@ -973,7 +1028,7 @@ def get_shared_campaign_scheduler(required: bool = True) -> SharedCampaignSchedu
 
 
 @app.post("/api/tenants/register", status_code=201, dependencies=[Depends(limit_auth_register)])
-def register_tenant(body: TenantRegisterRequest) -> dict:
+def register_tenant(body: TenantRegisterRequest, request: Request, response: Response) -> dict:
     try:
         result = auth_service.register_tenant(body.email, body.password, body.name, body.business_name)
         tenant_id = result["user"].get("tenant_id")
@@ -997,6 +1052,7 @@ def register_tenant(body: TenantRegisterRequest) -> dict:
                 reset_scope(scope_token)
             schedule_tenant_campaigns(str(tenant_id))
             sync_shared_campaign_tenant(str(tenant_id))
+        set_refresh_cookie(response, request, result["user"])
         return result
     except RuntimeError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
@@ -1199,8 +1255,26 @@ def revoke_shop_api_key(shop_id: str, key_id: str, request: Request, owner: dict
 
 
 
+_REFRESH_COOKIE_NAMES = {
+    "customer": "streetlane_customer_refresh",
+    "admin": "streetlane_admin_refresh",
+    "owner": "streetlane_owner_refresh",
+}
+_REFRESH_COOKIE_PATH = "/api/auth"
+
+
+def set_refresh_cookie(response: Response, request: Request, user: dict) -> None:
+    raw_token, expires_at = auth_service.create_refresh_session(user)
+    max_age = max(0, int((expires_at - datetime.now(timezone.utc)).total_seconds()))
+    response.set_cookie(
+        key=_REFRESH_COOKIE_NAMES[user["role"]], value=raw_token,
+        max_age=max_age, httponly=True, secure=request.url.scheme == "https",
+        samesite="strict", path=_REFRESH_COOKIE_PATH,
+    )
+
+
 @app.post("/api/tenants/login", dependencies=[Depends(limit_auth_login)])
-def tenant_login(request: LoginRequest) -> dict:
+def tenant_login(request: LoginRequest, http_request: Request, response: Response) -> dict:
     try:
         result = auth_service.login_admin(request.email, request.password)
         if result["user"].get("role") != "owner":
@@ -1208,6 +1282,7 @@ def tenant_login(request: LoginRequest) -> dict:
         user = next((row for row in data_store.read_collection("users") if row.get("id") == result["user"].get("id")), {})
         if settings.email_verification_required and not user.get("email_verified", True):
             raise HTTPException(status_code=403, detail="Verify the workspace owner email before signing in.")
+        set_refresh_cookie(response, http_request, result["user"])
         return result
     except RuntimeError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
@@ -1216,13 +1291,14 @@ def tenant_login(request: LoginRequest) -> dict:
 
 
 @app.post("/api/admin/login", dependencies=[Depends(limit_auth_login)])
-def admin_login(request: LoginRequest) -> dict:
+def admin_login(request: LoginRequest, http_request: Request, response: Response) -> dict:
     if not settings.admin_email or not hmac.compare_digest(request.email.strip().casefold(), settings.admin_email.strip().casefold()):
         raise HTTPException(status_code=401, detail="Email or password is incorrect.")
     try:
         result = auth_service.login_admin(request.email, request.password)
         if result["user"].get("role") != "admin":
             raise HTTPException(status_code=401, detail="Email or password is incorrect.")
+        set_refresh_cookie(response, http_request, result["user"])
         return result
     except RuntimeError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
@@ -1230,13 +1306,367 @@ def admin_login(request: LoginRequest) -> dict:
         raise HTTPException(status_code=401, detail="Email or password is incorrect.") from error
 
 
+@app.post("/api/auth/register", status_code=201, dependencies=[Depends(limit_auth_register)])
+def register_account(body: RegisterRequest, request: Request, response: Response) -> dict:
+    try:
+        result = auth_service.register(body.email, body.password, body.name, body.marketing_consent)
+        set_refresh_cookie(response, request, result["user"])
+        return result
+    except RuntimeError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except AuthError as error:
+        raise HTTPException(status_code=409 if "already exists" in str(error) else 422, detail=str(error)) from error
+
+
+@app.post("/api/auth/login", dependencies=[Depends(limit_auth_login)])
+def login_account(body: LoginRequest, request: Request, response: Response) -> dict:
+    try:
+        result = auth_service.login(body.email, body.password)
+    except RuntimeError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except AuthError as error:
+        raise HTTPException(status_code=401, detail="Email or password is incorrect.") from error
+    if result["user"].get("role") != "customer":
+        raise HTTPException(status_code=401, detail="Use the administrator sign-in for this account.")
+    set_refresh_cookie(response, request, result["user"])
+    return result
+
+
+@app.post("/api/auth/refresh/{role}", dependencies=[Depends(limit_auth_login)])
+def refresh_auth_session(role: str, request: Request, response: Response) -> dict:
+    cookie_name = _REFRESH_COOKIE_NAMES.get(role)
+    if cookie_name is None:
+        raise HTTPException(status_code=404, detail="Refresh route not found.")
+    raw_token = request.cookies.get(cookie_name)
+    if not raw_token:
+        raise HTTPException(status_code=401, detail="Refresh session is invalid or expired.")
+    try:
+        result, next_token, expires_at = auth_service.rotate_refresh_session(raw_token, role)
+    except AuthError as error:
+        response.delete_cookie(cookie_name, path=_REFRESH_COOKIE_PATH, httponly=True, samesite="strict", secure=request.url.scheme == "https")
+        return JSONResponse(status_code=401, content={"detail": "Refresh session is invalid or expired."}, headers={
+            "Set-Cookie": response.headers.get("set-cookie", "")
+        })
+    max_age = max(0, int((expires_at - datetime.now(timezone.utc)).total_seconds()))
+    response.set_cookie(
+        key=cookie_name, value=next_token, max_age=max_age, httponly=True,
+        secure=request.url.scheme == "https", samesite="strict", path=_REFRESH_COOKIE_PATH,
+    )
+    return result
+
+
 @app.get("/api/auth/me")
 def current_account(user: dict = Depends(get_current_user)) -> dict:
     return user
 
 
+def account_catalog_products() -> list[dict]:
+    """Products a signed-in shopper can discover, including the public demo catalogue."""
+    demo_products, _events, _customers = public_demo_catalog()
+    unique = {}
+    for product in [*demo_products, *get_products(), *data_store.read_collection("marketplace_products")]:
+        product_id = str(product.get("id") or "")
+        if product_id:
+            unique[product_id] = product
+    return list(unique.values())
+
+
+@app.get("/api/account")
+def account_overview(user: dict = Depends(get_current_user)) -> dict:
+    if user.get("role") != "customer":
+        raise HTTPException(status_code=403, detail="A customer account is required.")
+    stored = next((row for row in data_store.read_collection("users") if row.get("id") == user["id"]), None)
+    if not stored:
+        raise HTTPException(status_code=404, detail="Account not found.")
+    events = [row for row in data_store.read_collection("events") if str(row.get("customer_id")) == str(user["id"])]
+    products = {str(row.get("id")): row for row in account_catalog_products()}
+    saved = [row for row in data_store.read_collection("wishlists") if str(row.get("user_id")) == str(user["id"])]
+    activity = sorted(events, key=lambda row: str(row.get("timestamp") or ""), reverse=True)[:100]
+    return {"user": {key: stored.get(key) for key in ("id", "email", "name", "created_at", "marketing_consent", "interests")},
+            "wishlist": [products[str(row.get("product_id"))] for row in saved if str(row.get("product_id")) in products],
+            "recently_viewed": [products[str(row.get("product_id"))] for row in activity if row.get("event_type") in {"view", "product_view"} and str(row.get("product_id")) in products],
+            "activity": [{"event_type": row.get("event_type"), "timestamp": row.get("timestamp"), "product_id": row.get("product_id"), "query": row.get("query")} for row in activity]}
+
+
+@app.patch("/api/account")
+def update_account(body: AccountUpdateRequest, user: dict = Depends(get_current_user)) -> dict:
+    if user.get("role") != "customer":
+        raise HTTPException(status_code=403, detail="A customer account is required.")
+    users = data_store.read_collection("users")
+    stored = next((row for row in users if row.get("id") == user["id"]), None)
+    if not stored:
+        raise HTTPException(status_code=404, detail="Account not found.")
+    stored["name"] = body.name.strip()
+    stored["interests"] = list(dict.fromkeys(value.strip()[:80] for value in body.interests if value.strip()))[:30]
+    stored["marketing_consent"] = body.marketing_consent
+    stored["updated_at"] = datetime.now(timezone.utc).isoformat()
+    data_store.write_collection("users", users)
+    consents = data_store.read_collection("marketing_consents")
+    consent = next((row for row in reversed(consents) if row.get("user_id") == user["id"] and row.get("channel") == "email"), None)
+    event = {"id": f"consent-{uuid4().hex}", "user_id": user["id"], "channel": "email", "consented": body.marketing_consent, "consented_at": datetime.now(timezone.utc).isoformat() if body.marketing_consent else None, "source": "account_settings"}
+    consents.append(event)
+    data_store.write_collection("marketing_consents", consents)
+    return {key: stored.get(key) for key in ("id", "email", "name", "created_at", "marketing_consent", "interests")}
+
+
+@app.post("/api/account/activity", status_code=201)
+def record_account_activity(body: AccountActivityRequest, user: dict = Depends(get_current_user)) -> dict:
+    if user.get("role") != "customer":
+        raise HTTPException(status_code=403, detail="A customer account is required.")
+    now = datetime.now(timezone.utc).isoformat()
+    if body.event_type == "search":
+        query = (body.query or "").strip()
+        if not query:
+            raise HTTPException(status_code=422, detail="A search query is required.")
+        rows = data_store.read_collection("account_searches")
+        rows.append({"id": f"search-{uuid4().hex}", "user_id": user["id"], "query": query, "timestamp": now})
+        data_store.write_collection("account_searches", rows)
+        event = {"event_type": "search", "query": query, "timestamp": now}
+        events = data_store.read_collection("events")
+        events.append({"id": f"event-{uuid4().hex}", "customer_id": user["id"], **event})
+        data_store.write_collection("events", events)
+    else:
+        products = {str(row.get("id")) for row in account_catalog_products()}
+        if not body.product_id or body.product_id not in products:
+            raise HTTPException(status_code=404, detail="Product is unavailable in the STREETLANE catalogue.")
+        if body.event_type.startswith("wishlist_"):
+            rows = data_store.read_collection("wishlists")
+            current = next((row for row in rows if str(row.get("user_id")) == str(user["id"]) and str(row.get("product_id")) == body.product_id), None)
+            desired = body.event_type == "wishlist_add"
+            if desired and not current:
+                rows.append({"id": f"wishlist-{uuid4().hex}", "user_id": user["id"], "product_id": body.product_id, "created_at": now})
+            if not desired and current:
+                rows.remove(current)
+            data_store.write_collection("wishlists", rows)
+        event = {"id": f"event-{uuid4().hex}", "customer_id": user["id"], "event_type": body.event_type, "product_id": body.product_id, "timestamp": now}
+        rows = data_store.read_collection("events")
+        rows.append(event)
+        data_store.write_collection("events", rows)
+    return {"recorded": True, "event_type": body.event_type, "timestamp": now}
+
+
+def _rank_for_account(user: dict, limit: int = 8) -> tuple[list[dict], str, dict]:
+    products = account_catalog_products()
+    user_events = [row for row in data_store.read_collection("events") if str(row.get("customer_id")) == str(user["id"])]
+    searches = [row.get("query", "") for row in data_store.read_collection("account_searches")
+                if isinstance(row, dict) and str(row.get("user_id")) == str(user["id"])]
+    products_by_id = {str(row.get("id")): row for row in products}
+    saved_ids = {str(row.get("product_id")) for row in data_store.read_collection("wishlists") if str(row.get("user_id")) == str(user["id"])}
+    interacted_ids = {str(row.get("product_id")) for row in user_events if row.get("product_id")}
+    category_weights: dict[str, int] = {}
+    brand_weights: dict[str, int] = {}
+    for product_id in interacted_ids | saved_ids:
+        product = products_by_id.get(product_id) or {}
+        if product.get("category"):
+            category_weights[str(product["category"]).casefold()] = category_weights.get(str(product["category"]).casefold(), 0) + (3 if product_id in saved_ids else 1)
+        if product.get("brand"):
+            brand_weights[str(product["brand"]).casefold()] = brand_weights.get(str(product["brand"]).casefold(), 0) + (2 if product_id in saved_ids else 1)
+    interest_terms = [str(value).casefold().strip() for value in user.get("interests", []) if str(value).strip()]
+    recent_searches = [str(query).casefold().strip() for query in searches[-12:] if str(query).strip()]
+    popular = recommend_products(str(user["id"]), products, user_events, limit=len(products))
+    popularity_order = {str(row.get("id")): index for index, row in enumerate(popular)}
+    has_profile = bool(interest_terms or recent_searches or interacted_ids or saved_ids)
+    scored = []
+    for product in products:
+        product_id = str(product.get("id"))
+        text = " ".join(str(product.get(key) or "") for key in ("name", "brand", "category", "description", "tags")).casefold()
+        score, reasons = 0, []
+        for term in interest_terms:
+            words = [word for word in term.split() if len(word) > 2]
+            hits = sum(1 for word in words if word in text)
+            if hits:
+                score += 4 * hits
+                reasons.append(f"matches your interest in {term}")
+        for query in recent_searches:
+            words = [word for word in query.split() if len(word) > 2]
+            hits = sum(1 for word in words if word in text)
+            if hits:
+                score += 3 * hits
+                reasons.append(f"matches your search for {query}")
+        category = str(product.get("category") or "").casefold()
+        brand = str(product.get("brand") or "").casefold()
+        score += category_weights.get(category, 0) * 3 + brand_weights.get(brand, 0) * 2
+        if category_weights.get(category): reasons.append(f"similar to products you viewed in {product.get('category')}")
+        if brand_weights.get(brand): reasons.append("from a brand in your activity")
+        if product_id in saved_ids or product_id in interacted_ids:
+            score -= 12
+        scored.append((score, popularity_order.get(product_id, len(popularity_order)), product, reasons))
+    scored.sort(key=lambda item: (-item[0], item[1], str(item[2].get("id"))))
+    fallback = [{**product, "reason": "; ".join(dict.fromkeys(reasons)) if score > 0 and reasons else ("Popular catalogue picks while your profile is learning." if not has_profile else "Recommended from your recorded activity and catalogue similarity.")} for score, _rank, product, reasons in scored[:limit]]
+    preferred_categories = [name for name, _count in sorted(category_weights.items(), key=lambda pair: (-pair[1], pair[0]))]
+    profile = {"learning": not has_profile, "activity_count": len(user_events), "search_count": len(searches), "preferred_categories": [next((str(row.get("category")) for row in products if str(row.get("category", "")).casefold() == name), name) for name in preferred_categories[:8]], "interests": user.get("interests", [])}
+    status = ollama_client.status()
+    if not status.get("available") or not fallback:
+        return fallback, "local_recommendation_engine", profile
+    interest_context = {"interests": user.get("interests", []), "recent_searches": searches[-8:], "preferred_categories": profile["preferred_categories"], "viewed_categories": profile["preferred_categories"]}
+    candidates = [{"id": str(row.get("id")), "name": row.get("name"), "category": row.get("category"), "brand": row.get("brand"), "description": (row.get("description") or "")[:300]} for row in fallback]
+    prompt = "Rank only the provided product IDs for this shopper. Return strict JSON: {\"product_ids\":[...]} with no other text. Use the provided interests and recent searches only. Do not invent product facts.\n" + json.dumps({"shopper_context": interest_context, "products": candidates}, ensure_ascii=False)
+    try:
+        raw = ollama_client.generate(prompt)
+        parsed = json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
+        ids = parsed.get("product_ids", [])
+        by_id = {str(row.get("id")): row for row in fallback}
+        ranked = [by_id[str(product_id)] for product_id in ids if str(product_id) in by_id]
+        seen = {str(row.get("id")) for row in ranked}
+        ranked.extend(row for row in fallback if str(row.get("id")) not in seen)
+        return [{**row, "reason": row.get("reason") or "Ranked by local Ollama using your saved interests and STREETLANE activity."} for row in ranked[:limit]], "local_ollama", profile
+    except (RuntimeError, ValueError, TypeError, KeyError):
+        return fallback, "local_recommendation_engine", profile
+
+
+@app.get("/api/account/recommendations")
+def account_recommendations(user: dict = Depends(get_current_user)) -> dict:
+    if user.get("role") != "customer":
+        raise HTTPException(status_code=403, detail="A customer account is required.")
+    products, provider, profile = _rank_for_account(user)
+    record_recommendation_generation(str(user["id"]), [str(row.get("id")) for row in products])
+    return {"recommendations": products, "provider": provider, "ai_available": provider == "local_ollama", "profile": profile}
+
+
+@app.post("/api/account/wishlist/{product_id}")
+def toggle_wishlist(product_id: str, user: dict = Depends(get_current_user)) -> dict:
+    if user.get("role") != "customer":
+        raise HTTPException(status_code=403, detail="A customer account is required.")
+    products = {str(row.get("id")) for row in account_catalog_products()}
+    if product_id not in products:
+        raise HTTPException(status_code=404, detail="Product not found.")
+    rows = data_store.read_collection("wishlists")
+    existing = next((row for row in rows if str(row.get("user_id")) == str(user["id"]) and str(row.get("product_id")) == product_id), None)
+    if existing:
+        rows.remove(existing)
+        saved = False
+    else:
+        rows.append({"id": f"wishlist-{uuid4().hex}", "user_id": user["id"], "product_id": product_id, "created_at": datetime.now(timezone.utc).isoformat()})
+        saved = True
+    data_store.write_collection("wishlists", rows)
+    return {"saved": saved}
+
+
+@app.get("/api/public/ai/status")
+def local_ai_status() -> dict:
+    return ollama_client.status()
+
+
+@app.get("/api/admin/integrations/ollama/status")
+def admin_ollama_status(_user: dict = Depends(require_admin)) -> dict:
+    return ollama_client.status(include_models=True)
+
+
+@app.post("/api/admin/integrations/ollama/connect-test")
+def admin_ollama_connect_test(_user: dict = Depends(require_admin)) -> dict:
+    status = ollama_client.status(include_models=True)
+    detail = (f"Ollama is responding; {status['installed_model_count']} model(s) are installed."
+              if status["service_available"] else "Ollama did not respond at the configured local service URL.")
+    return {**status, "detail": detail}
+
+
+@app.put("/api/admin/integrations/ollama/model")
+def admin_ollama_select_model(body: OllamaModelRequest, user: dict = Depends(require_admin)) -> dict:
+    status = ollama_client.status(include_models=True)
+    if not status["service_available"]:
+        raise HTTPException(status_code=503, detail="Ollama is unavailable. Start the local service before selecting a model.")
+    if body.model not in status.get("installed_models", []):
+        raise HTTPException(status_code=422, detail="Choose a model reported as installed by Ollama.")
+    try:
+        path = PROJECT_ROOT_ENV_FILE
+        existing = path.read_text(encoding="utf-8") if path.exists() else ""
+        lines = existing.splitlines()
+        updated, seen = [], False
+        for line in lines:
+            if line.strip().startswith("OLLAMA_MODEL="):
+                if not seen:
+                    updated.append(f"OLLAMA_MODEL={body.model}")
+                    seen = True
+            else:
+                updated.append(line)
+        if not seen:
+            updated.append(f"OLLAMA_MODEL={body.model}")
+        path.write_text("\n".join(updated) + "\n", encoding="utf-8", newline="")
+    except OSError as error:
+        logger.error("Could not persist Ollama model selection: %s", type(error).__name__)
+        raise HTTPException(status_code=500, detail="Could not save OLLAMA_MODEL in the project root .env.") from error
+    ollama_client.model = body.model
+    settings.ollama_model = body.model
+    write_audit("admin.ollama.model_selected", user.get("tenant_id") or "local-admin", details={"actor_id": user["id"], "model": body.model})
+    return ollama_client.status(include_models=True)
+
+
+@app.post("/api/public/ai/discover")
+def local_ai_discover(body: AiDiscoveryRequest, request: Request) -> dict:
+    enforce_rate_limit(request, "public-ai-discovery", 20, 60)
+    catalog = public_product_discovery(request=request, query=body.query, limit=40)
+    candidates = catalog.get("products", [])
+    if not ollama_client.status().get("available"):
+        return {"query": body.query, "products": candidates[:12], "provider": "catalog_search", "ai_available": False, "detail": "Local Ollama is unavailable; showing catalogue search matches."}
+    prompt = "Match this shopping request to only the provided products. Return strict JSON {\"product_ids\":[...]} in best-first order. Do not invent details.\n" + json.dumps({"request": body.query, "products": [{key: row.get(key) for key in ("id", "name", "category", "brand", "description")} for row in candidates]}, ensure_ascii=False)
+    try:
+        raw = ollama_client.generate(prompt)
+        payload = json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
+        by_id = {str(row.get("id")): row for row in candidates}
+        ordered = [by_id[str(product_id)] for product_id in payload.get("product_ids", []) if str(product_id) in by_id]
+        if ordered:
+            return {"query": body.query, "products": ordered[:12], "provider": "local_ollama", "ai_available": True}
+    except (RuntimeError, ValueError, TypeError):
+        pass
+    return {"query": body.query, "products": candidates[:12], "provider": "catalog_search", "ai_available": False, "detail": "AI ranking was unavailable; showing catalogue search matches."}
+
+
+@app.get("/api/admin/integrations/smtp/status")
+def admin_smtp_status(_user: dict = Depends(require_admin)) -> dict:
+    return smtp_status(settings)
+
+
+@app.post("/api/admin/integrations/smtp/connect-test")
+def admin_smtp_connect_test(_user: dict = Depends(require_admin)) -> dict:
+    try:
+        return test_smtp_connection(settings)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except RuntimeError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+
+
+@app.post("/api/admin/integrations/smtp/test")
+def admin_smtp_test(body: SmtpTestRequest, _user: dict = Depends(require_admin)) -> dict:
+    if not body.confirm_send:
+        raise HTTPException(status_code=400, detail="Explicitly confirm the single SMTP test message.")
+    if not settings.test_email.strip():
+        raise HTTPException(status_code=409, detail="Configure TEST_EMAIL before requesting an SMTP test.")
+    try:
+        return send_test_message(settings, settings.test_email.strip())
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except RuntimeError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+
+
+@app.post("/api/admin/ai/generate")
+def admin_ai_generate(body: dict, _user: dict = Depends(require_admin)) -> dict:
+    task = str(body.get("task", "")).strip()
+    text = str(body.get("text", "")).strip()[:4000]
+    if task not in {"campaign", "subject", "description", "segment"} or not text:
+        raise HTTPException(status_code=422, detail="Provide a supported task and source text.")
+    prompts = {"campaign": "Write a concise, honest marketing email draft from this brief. Do not invent offers or claims.",
+               "subject": "Suggest five concise email subject lines for this campaign brief. Do not invent offers.",
+               "description": "Improve this product description without adding unsupported product facts.",
+               "segment": "Suggest privacy-conscious customer segment criteria using only the supplied aggregate activity context."}
+    try:
+        generated = ollama_client.generate(f"{prompts[task]}\n\nInput:\n{text}")
+    except RuntimeError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    return {"text": generated, "provider": "local_ollama", "model": settings.ollama_model}
+
+
 @app.post("/api/auth/logout")
-def logout_admin(user: dict = Depends(require_admin)) -> dict:
+def logout_account(response: Response, request: Request, user: dict = Depends(get_current_user)) -> dict:
+    _invalidate_account_sessions(user)
+    cookie_name = _REFRESH_COOKIE_NAMES.get(user.get("role"))
+    if cookie_name:
+        response.delete_cookie(cookie_name, path=_REFRESH_COOKIE_PATH, httponly=True, samesite="strict", secure=request.url.scheme == "https")
+    return {"logged_out": True}
+
+
+def _invalidate_account_sessions(user: dict) -> dict:
     users = data_store.read_collection("users")
     for row in users:
         if row.get("id") == user.get("id"):
@@ -1245,13 +1675,32 @@ def logout_admin(user: dict = Depends(require_admin)) -> dict:
     else:
         raise HTTPException(status_code=401, detail="Session is no longer valid.")
     data_store.write_collection("users", users)
+    auth_service.revoke_refresh_sessions_for_user(user["id"])
     return {"logged_out": True}
+
+
+# Kept for compatibility with existing admin integrations and unit tests.
+def logout_admin(user: dict) -> dict:
+    return _invalidate_account_sessions(user)
 
 
 @app.post("/api/auth/password-reset/request", status_code=202, dependencies=[Depends(limit_account_token)])
 def request_password_reset(body: AccountTokenRequest) -> dict:
-    # Do not create an unusable reset token or claim that a message was sent.
-    return {"detail": "Email-based password recovery is disabled. Contact an authorized workspace administrator."}
+    if not settings.auth_email_enabled:
+        return {"detail": "Email-based password recovery is disabled. Contact an authorized workspace administrator."}
+    email = body.email.strip().casefold()
+    stored = next((row for row in data_store.read_collection("users") if row.get("email", "").casefold() == email and row.get("role") == "customer"), None)
+    # Keep the response uniform to avoid disclosing whether an account exists.
+    if stored:
+        if not account_link_base():
+            raise HTTPException(status_code=503, detail="Set FRONTEND_SITE_URL before enabling account email delivery.")
+        raw = issue_account_token(stored, "password-reset")
+        link = f"{account_link_base()}/#reset-password={raw}"
+        if not send_account_email(stored["email"], "Reset your STREETLANE password", f"Use this link to reset your password: {link}\n\nThis link expires in 30 minutes."):
+            digest = hashlib.sha256(raw.encode()).hexdigest()
+            data_store.write_collection("account_tokens", [row for row in data_store.read_collection("account_tokens") if not hmac.compare_digest(str(row.get("token_hash", "")), digest)])
+            raise HTTPException(status_code=503, detail="Password reset email could not be accepted by SMTP. Check the local email settings and retry.")
+    return {"detail": "If the account exists and SMTP accepts the message, password reset instructions will be sent."}
 
 
 @app.post("/api/auth/password-reset/complete")
@@ -1271,6 +1720,7 @@ def complete_password_reset(body: PasswordResetCompleteRequest) -> dict:
     user["password_hash"] = password_hasher.hash(body.new_password)
     user["token_version"] = int(user.get("token_version", 0)) + 1
     data_store.write_collection("users", users)
+    auth_service.revoke_refresh_sessions_for_user(user["id"])
     match["used_at"] = now.isoformat()
     tokens = [row for row in tokens if row.get("user_id") != user["id"] or row.get("purpose") != "password-reset"]
     data_store.write_collection("account_tokens", tokens)
@@ -1429,6 +1879,83 @@ def admin_customers(_user: dict = Depends(require_admin)) -> list[dict]:
         {key: customer.get(key) for key in ("id", "name", "email", "city")}
         for customer in admin_customer_rows()
     ]
+
+
+@app.get("/api/admin/users")
+def admin_registered_users(q: str = "", limit: int = 100, offset: int = 0, _user: dict = Depends(require_admin)) -> dict:
+    """Return safe account directory fields; password hashes and tokens are excluded."""
+    query = q.strip().casefold()
+    rows = [{**{key: row.get(key) for key in ("id", "email", "name", "role", "created_at", "marketing_consent", "email_verified")},
+             "active": row.get("is_active", True) is not False}
+            for row in data_store.read_collection("users") if row.get("role") == "customer"]
+    if query:
+        rows = [row for row in rows if query in str(row.get("email") or "").casefold() or query in str(row.get("name") or "").casefold()]
+    rows.sort(key=lambda row: str(row.get("created_at") or ""), reverse=True)
+    start = max(0, offset)
+    return {"users": rows[start:start + max(1, min(limit, 200))], "total": len(rows)}
+
+
+def _admin_customer(user_id: str) -> dict:
+    user = next((row for row in data_store.read_collection("users") if str(row.get("id")) == user_id and row.get("role") == "customer"), None)
+    if not user:
+        raise HTTPException(status_code=404, detail="Registered customer account not found.")
+    return user
+
+
+@app.get("/api/admin/users/{user_id}")
+def admin_user_profile(user_id: str, _actor: dict = Depends(require_admin)) -> dict:
+    user = _admin_customer(user_id)
+    products = {str(row.get("id")): row for row in account_catalog_products()}
+    activity = [row for row in data_store.read_collection("events") if str(row.get("customer_id")) == user_id]
+    activity.sort(key=lambda row: str(row.get("timestamp") or ""), reverse=True)
+    wishlist = [row for row in data_store.read_collection("wishlists") if str(row.get("user_id")) == user_id]
+    searches = [row for row in data_store.read_collection("account_searches") if str(row.get("user_id")) == user_id]
+    recs = [row for row in data_store.read_collection("recommendation_requests") if str(row.get("customer_id")) == user_id]
+    recs.sort(key=lambda row: str(row.get("created_at") or ""), reverse=True)
+    return {
+        "user": {key: user.get(key) for key in ("id", "email", "name", "created_at", "marketing_consent", "email_verified", "interests")}
+                | {"active": user.get("is_active", True) is not False},
+        "activity": [{**row, "product": products.get(str(row.get("product_id")))} for row in activity[:100]],
+        "search_history": sorted(searches, key=lambda row: str(row.get("timestamp") or ""), reverse=True)[:100],
+        "wishlist": [products[str(row.get("product_id"))] for row in wishlist if str(row.get("product_id")) in products],
+        "recommendation_history": recs[:50],
+    }
+
+
+@app.patch("/api/admin/users/{user_id}")
+def admin_update_user(user_id: str, body: AdminUserUpdateRequest, actor: dict = Depends(require_admin)) -> dict:
+    users = data_store.read_collection("users")
+    user = next((row for row in users if str(row.get("id")) == user_id and row.get("role") == "customer"), None)
+    if not user:
+        raise HTTPException(status_code=404, detail="Registered customer account not found.")
+    changed = []
+    if body.name is not None:
+        if not body.name.strip():
+            raise HTTPException(status_code=422, detail="A user name cannot be blank.")
+        user["name"] = body.name.strip()
+        changed.append("name")
+    if body.interests is not None:
+        user["interests"] = list(dict.fromkeys(value.strip()[:80] for value in body.interests if value.strip()))[:30]
+        changed.append("interests")
+    user["updated_at"] = datetime.now(timezone.utc).isoformat()
+    data_store.write_collection("users", users)
+    write_audit("admin.user.updated", actor.get("tenant_id") or "local-admin", details={"actor_id": actor["id"], "user_id": user_id, "changed_fields": changed})
+    return {key: user.get(key) for key in ("id", "email", "name", "created_at", "marketing_consent", "email_verified", "interests")} | {"active": user.get("is_active", True) is not False}
+
+
+@app.patch("/api/admin/users/{user_id}/status")
+def admin_update_user_status(user_id: str, body: AdminUserStatusRequest, actor: dict = Depends(require_admin)) -> dict:
+    users = data_store.read_collection("users")
+    user = next((row for row in users if str(row.get("id")) == user_id and row.get("role") == "customer"), None)
+    if not user:
+        raise HTTPException(status_code=404, detail="Registered customer account not found.")
+    previous = user.get("is_active", True) is not False
+    user["is_active"] = body.active
+    user["token_version"] = int(user.get("token_version", 0)) + 1
+    data_store.write_collection("users", users)
+    auth_service.revoke_refresh_sessions_for_user(user_id)
+    write_audit("admin.user.activated" if body.active else "admin.user.deactivated", actor.get("tenant_id") or "local-admin", details={"actor_id": actor["id"], "user_id": user_id, "previous_active": previous, "active": body.active})
+    return {"id": user_id, "active": body.active, "sessions_revoked": True}
 
 
 @app.get("/api/admin/segments")
@@ -1760,11 +2287,23 @@ def public_product_discovery(
     # External provider costs and terms are respected: only explicit searches fan out.
     if query.strip():
         external_products, provider_statuses = marketplace_service.search(query.strip(), marketplace or None)
-    ranked = ranked + [
+        if external_products:
+            cached = data_store.read_collection("marketplace_products")
+            by_id = {str(row.get("id")): row for row in cached if row.get("id")}
+            by_id.update({str(row.get("id")): row for row in external_products if row.get("id")})
+            data_store.write_collection("marketplace_products", list(by_id.values())[-2000:])
+    external_ranked = [
         {**row, "seller_name": row.get("marketplace"), "view_count": 0, "purchase_count": 0,
          "ranking_label": "Provider listing; no external sales ranking supplied.", "source_type": "external_marketplace"}
         for row in external_products
     ]
+    if external_ranked:
+        # Once a real provider has returned products for this search, the primary
+        # results contain provider listings only. Synthetic data remains clearly
+        # separated and is not mixed into real product results.
+        ranked = external_ranked
+    else:
+        ranked = ranked + external_ranked
     q = query.strip().casefold()
     selected = []
     for product in ranked:
@@ -1794,7 +2333,7 @@ def public_product_discovery(
     by_sales = sorted(products and rank_public_products(products, events) or [], key=lambda row: (-row["purchase_count"], -row["view_count"], str(row.get("id"))))
     by_views = sorted(products and rank_public_products(products, events) or [], key=lambda row: (-row["view_count"], -row["purchase_count"], str(row.get("id"))))
     trending = sorted(products and rank_public_products(products, events) or [], key=lambda row: (-row["view_count"] - row["purchase_count"] * 2, str(row.get("id"))))
-    clean = lambda rows: [{key: item.get(key) for key in ("id", "name", "category", "subcategory", "brand", "price", "currency", "image_url", "rating", "rating_count", "seller_name", "seller_url", "availability", "marketplace", "view_count", "purchase_count", "ranking_label", "source_type", "source_fetched_at", "duplicate_count", "duplicate_group_id")} for item in rows]
+    clean = lambda rows: [{key: item.get(key) for key in ("id", "name", "description", "category", "subcategory", "brand", "price", "currency", "image_url", "rating", "rating_count", "seller_name", "seller_url", "availability", "marketplace", "view_count", "purchase_count", "ranking_label", "source_type", "source_fetched_at", "duplicate_count", "duplicate_group_id")} for item in rows]
     successful_sources = [row["provider"] for row in provider_statuses if row.get("status") in {"ok", "cached"}]
     rated_products = [row for row in products if row.get("rating") is not None]
     return {"products": clean(selected[max(0, offset):max(0, offset) + max(1, min(limit, 200))]), "total": len(selected), "categories": categories, "brands": brands, "best_selling": clean(by_sales[:8]), "most_purchased": clean(by_sales[:8]), "most_viewed": clean(by_views[:8]), "trending": clean(trending[:8]), "most_popular": clean(trending[:8]), "highest_rated": clean(sorted(rated_products, key=lambda row: (-float(row.get("rating")), -int(row.get("rating_count") or 0)))[:8]), "top_categories": [{"name": category_name, "products": sum(1 for row in products if row.get("category") == category_name), "purchases": sum(row["purchase_count"] for row in rank_public_products(products, events) if row.get("category") == category_name)} for category_name in sorted({str(row.get("category")) for row in products if row.get("category")})], "personas_available": bool(customers), "external_catalogues_available": bool(successful_sources), "external_sources": successful_sources, "provider_statuses": provider_statuses, "data_label": "External products are provider listings; demo products and activity rankings are synthetic estimates." if external_products else "Synthetic STREETLANE demo catalogue; marketplace providers require credentials and an explicit search."}
@@ -1804,6 +2343,113 @@ def public_product_discovery(
 def public_marketplace_provider_status() -> dict:
     # Only non-secret readiness state is returned. Configured does not mean verified.
     return {"providers": marketplace_service.statuses()}
+
+
+def flipkart_adapter():
+    return next((adapter for adapter in marketplace_service.adapters if adapter.provider == "Flipkart"), None)
+
+
+_flipkart_verification = {"status": "not_checked", "last_success": None, "last_attempt": None,
+                         "products_available": 0, "detail": "Run a read-only product search to verify access."}
+
+
+@app.get("/api/admin/integrations/flipkart/status")
+def admin_flipkart_status(_user: dict = Depends(require_admin)) -> dict:
+    adapter = flipkart_adapter()
+    return {"configured": bool(adapter and adapter.configured), **_flipkart_verification}
+
+
+@app.post("/api/admin/integrations/flipkart/verify")
+def admin_flipkart_verify(_user: dict = Depends(require_admin)) -> dict:
+    now = datetime.now(timezone.utc).isoformat()
+    adapter = flipkart_adapter()
+    _flipkart_verification["last_attempt"] = now
+    if not adapter or not adapter.configured:
+        _flipkart_verification.update(status="credentials_missing", products_available=0,
+                                      detail="Set FLIPKART_AFFILIATE_ID and FLIPKART_AFFILIATE_TOKEN in the project root .env, then restart the backend.")
+        return {"configured": False, **_flipkart_verification}
+    try:
+        rows = adapter.search("streetwear")
+        _flipkart_verification.update(status="verified" if rows else "verified_no_products",
+                                      last_success=now, products_available=len(rows),
+                                      detail=f"Flipkart accepted a read-only search and returned {len(rows)} product listings.")
+    except ProviderError as error:
+        if error.status_code == 429:
+            status, detail = "rate_limited", "Flipkart rate limit reached. Wait before verifying again."
+        elif error.status_code in {401, 403}:
+            status, detail = "invalid_credentials", "Flipkart rejected the configured affiliate credentials or access."
+        elif error.status_code is None:
+            status, detail = "network_error", "The local backend could not reach the Flipkart API. Check network access and retry."
+        else:
+            status, detail = "provider_error", f"Flipkart API returned HTTP {error.status_code}. Provider response details were withheld."
+        _flipkart_verification.update(status=status, products_available=0, detail=detail)
+    except Exception:
+        _flipkart_verification.update(status="provider_error", products_available=0,
+                                      detail="Flipkart verification failed. Provider response details were withheld.")
+    return {"configured": True, **_flipkart_verification}
+
+
+@app.get("/api/public/flipkart/feeds")
+def public_flipkart_feeds(request: Request) -> dict:
+    enforce_rate_limit(request, "flipkart-feed", 20, 60)
+    adapter = flipkart_adapter()
+    if adapter is None or not adapter.configured:
+        return {"configured": False, "categories": [], "status": "credentials_missing"}
+    try:
+        # Feed URLs embed the affiliate tracking identifier and expire. Keep
+        # provider URLs on the backend and expose only category names.
+        categories = [{"name": row["name"]} for row in adapter.feed_categories() if row.get("name")]
+        return {"configured": True, "categories": categories, "status": "ok"}
+    except Exception as error:
+        raise HTTPException(status_code=502, detail="Flipkart feed listing is unavailable.") from error
+
+
+@app.get("/api/public/flipkart/feeds/{category}")
+def public_flipkart_feed_products(category: str, request: Request, limit: int = 100) -> dict:
+    enforce_rate_limit(request, "flipkart-feed", 20, 60)
+    adapter = flipkart_adapter()
+    if adapter is None or not adapter.configured:
+        return {"configured": False, "products": [], "status": "credentials_missing"}
+    try:
+        products = adapter.feed_products(category, max(1, min(limit, 500)))
+        return {"configured": True, "products": products, "total": len(products), "status": "ok"}
+    except ProviderError as error:
+        if error.code == "category_not_found":
+            raise HTTPException(status_code=404, detail="Flipkart feed category not found.") from error
+        raise HTTPException(status_code=502, detail="Flipkart product feed is unavailable.") from error
+    except Exception as error:
+        raise HTTPException(status_code=502, detail="Flipkart product feed is unavailable.") from error
+
+
+@app.get("/api/public/marketplaces/flipkart/products/{product_id}")
+def public_flipkart_product_details(product_id: str, request: Request) -> dict:
+    enforce_rate_limit(request, "public-flipkart-product", 30, 60)
+    if not product_id.strip() or len(product_id) > 100:
+        raise HTTPException(status_code=422, detail="Enter a valid Flipkart product ID.")
+    adapter = flipkart_adapter()
+    if not adapter or not adapter.configured:
+        raise HTTPException(status_code=503, detail="Flipkart Affiliate credentials are not configured.")
+    try:
+        products = adapter.product_details(product_id)
+    except ProviderError as error:
+        raise HTTPException(status_code=502, detail="Flipkart product lookup failed; provider response details were withheld.") from error
+    if not products:
+        raise HTTPException(status_code=404, detail="Flipkart did not return that product ID.")
+    product = products[0]
+    product["source_fetched_at"] = datetime.now(timezone.utc).isoformat()
+    return {"product": product}
+
+
+@app.get("/api/public/flipkart/offers")
+def public_flipkart_offers(request: Request, deals_today: bool = False) -> dict:
+    enforce_rate_limit(request, "flipkart-offers", 10, 60)
+    adapter = flipkart_adapter()
+    if adapter is None or not adapter.configured:
+        return {"configured": False, "offers": [], "status": "credentials_missing"}
+    try:
+        return {"configured": True, "offers": adapter.offers(deals_today), "status": "ok"}
+    except Exception as error:
+        raise HTTPException(status_code=502, detail="Flipkart offers are unavailable.") from error
 
 
 @app.post("/api/public/providers/{provider}/test")
@@ -2037,6 +2683,10 @@ def admin_campaigns(_user: dict = Depends(require_admin)) -> dict:
 
 
 def require_campaign_operator(request: Request, user: dict = Depends(require_admin)) -> dict:
+    # The configured local system administrator is permitted to manage local
+    # campaigns. Production require_admin already excludes the global admin role.
+    if user.get("role") == "admin":
+        return user
     if user.get("role") == "owner" and user.get("tenant_id"):
         if settings.email_verification_required and not user.get("email_verified", True):
             raise HTTPException(status_code=403, detail="Verify the workspace owner email before continuing.")
@@ -2149,6 +2799,77 @@ def simulate_campaign_draft(campaign_id: str, operator: dict = Depends(require_c
         return {"campaign_id": campaign_id, "simulation": True, "delivery_enabled": False, "matched_customers": matched, "sent": 0, "open_rate": None, "click_rate": None, "content_preview": campaign.get("content"), "subject_preview": campaign.get("subject"), "scheduled_at": campaign.get("scheduled_at"), "simulated_at": simulated_at, "status": "draft", "detail": "Draft audience and content simulated. No email or SMS was sent."}
     finally:
         reset_scope(token)
+
+
+@app.post("/api/admin/campaign-drafts/{campaign_id}/send", dependencies=[Depends(limit_campaign_run)])
+def send_campaign_draft(campaign_id: str, body: CampaignDraftSendRequest, operator: dict = Depends(require_campaign_operator)) -> dict:
+    if not body.confirm_send or body.confirmation_text != "SEND":
+        raise HTTPException(status_code=400, detail="Explicitly confirm live sending by entering SEND.")
+    if settings.campaign_test_mode or not settings.allow_live_campaigns:
+        raise HTTPException(status_code=409, detail="Enable live campaign sending in local .env with CAMPAIGN_TEST_MODE=false and ALLOW_LIVE_CAMPAIGNS=true.")
+    if not smtp_status(settings)["configured"]:
+        raise HTTPException(status_code=409, detail="Configure SMTP before sending a campaign.")
+    if not campaign_manager._run_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Another campaign send is already running.")
+    tenant_id, token = campaign_draft_scope(operator)
+    try:
+        drafts = data_store.read_collection("campaign_drafts")
+        campaign = next((row for row in drafts if row.get("id") == campaign_id), None)
+        if not campaign:
+            raise HTTPException(status_code=404, detail="Campaign draft not found in this workspace.")
+        if campaign.get("audience_source") != "workspace":
+            raise HTTPException(status_code=409, detail="Live sends are limited to registered STREETLANE accounts; synthetic audiences are blocked.")
+        users = [row for row in data_store.read_collection("users") if row.get("role") == "customer" and not row.get("disabled_at")]
+        if campaign.get("audience_segment") != "all":
+            events = data_store.read_collection("events")
+            segment_by_customer = {str(row["customer_id"]): row["segment"] for row in build_rfm(users, events, data_store.read_collection("products"))}
+            users = [row for row in users if segment_by_customer.get(str(row.get("id")), "").casefold() == str(campaign.get("audience_segment", "")).casefold()]
+        consents = data_store.read_collection("marketing_consents")
+        consent_by_user = {}
+        for consent in consents:
+            if consent.get("channel") == "email":
+                consent_by_user[str(consent.get("user_id") or consent.get("customer_id"))] = consent.get("consented") is True
+        users = [row for row in users if row.get("marketing_consent") is True and consent_by_user.get(str(row.get("id")), False)]
+        logs = data_store.read_collection("campaign_logs")
+        already = {str(row.get("customer_id")) for row in logs if row.get("campaign_id") == campaign_id and row.get("status") in {"sent", "sending", "delivery_unknown"}}
+        selected = [row for row in users if str(row.get("id")) not in already]
+        if len(selected) > 1000:
+            selected = selected[:1000]
+        base_url = settings.public_api_url.strip().rstrip("/") or "http://localhost:8001"
+        accepted = failed = uncertain = 0
+        for customer in selected:
+            customer_id = str(customer["id"])
+            unsubscribe_token = sign_link(settings.jwt_secret_key, "unsubscribe", {"tenant_id": tenant_id, "shop_id": None, "campaign_id": campaign_id, "customer_id": customer_id, "jti": uuid4().hex}, timedelta(days=3650))
+            unsubscribe_url = f"{base_url}/api/unsubscribe/{unsubscribe_token}"
+            first_name = str(customer.get("name") or "there").strip().split(" ")[0]
+            content = str(campaign.get("content") or "").replace("{{first_name}}", first_name).replace("{{unsubscribe_url}}", unsubscribe_url)
+            subject = str(campaign.get("subject") or "STREETLANE update").replace("{{first_name}}", first_name)
+            html_content = "<html><body><main>" + html.escape(content).replace("\n", "<br>") + f'<p><a href="{html.escape(unsubscribe_url, quote=True)}">Unsubscribe from marketing email</a></p></main></body></html>'
+            entry = {"id": f"campaign-{uuid4().hex[:12]}", "campaign_id": campaign_id, "campaign_name": campaign.get("name"), "customer_id": customer_id, "customer_name": customer.get("name", "Customer"), "recipient": customer.get("email", ""), "subject": subject, "test_mode": False, "status": "sending", "timestamp": datetime.now(timezone.utc).isoformat()}
+            logs.append(entry)
+            data_store.write_collection("campaign_logs", logs)
+            try:
+                send_smtp_message(settings, str(customer.get("email") or ""), subject, content + "\n\nUnsubscribe: " + unsubscribe_url, html_content)
+                entry.update({"status": "sent", "detail": "SMTP accepted the message; recipient delivery is not confirmed."})
+                accepted += 1
+            except SMTPDeliveryUnknown as error:
+                entry.update({"status": "delivery_unknown", "detail": str(error)})
+                uncertain += 1
+            except (OSError, TimeoutError, ConnectionError) as error:
+                entry.update({"status": "delivery_unknown", "detail": f"SMTP outcome needs review ({type(error).__name__}); do not retry without checking provider logs."})
+                uncertain += 1
+            except Exception as error:
+                entry.update({"status": "failed", "detail": f"SMTP send failed ({type(error).__name__})."})
+                failed += 1
+            data_store.write_collection("campaign_logs", logs)
+        now = datetime.now(timezone.utc).isoformat()
+        campaign.update({"status": "sent" if accepted else "completed_without_acceptance", "last_send": {"eligible": len(selected), "accepted": accepted, "failed": failed, "delivery_unknown": uncertain, "at": now}})
+        data_store.write_collection("campaign_drafts", drafts)
+        write_audit("campaign.draft_live_send", tenant_id, details={"campaign_id": campaign_id, "eligible": len(selected), "accepted": accepted, "failed": failed, "delivery_unknown": uncertain})
+        return {"campaign_id": campaign_id, "eligible": len(selected), "accepted": accepted, "failed": failed, "delivery_unknown": uncertain, "delivery_confirmed": 0, "status": campaign["status"]}
+    finally:
+        reset_scope(token)
+        campaign_manager._run_lock.release()
 
 
 def delivery_resolution_history(tenant_id: str | None) -> list[dict]:
@@ -2291,6 +3012,21 @@ def run_admin_campaign_target(body: CampaignTargetRequest, _user: dict = Depends
         audience = preview.get("customers", preview.get("recipients", []))
         count = len(audience) if isinstance(audience, list) else int(preview.get("candidate_count", preview.get("recipient_count", 0)))
         return {"simulation": True, "delivery_enabled": False, "channel_delivery": "disabled", "target_type": body.target_type, "target_id": body.target_id, "matched_customers": count, "sent": 0, "open_rate": None, "click_rate": None, "detail": "Audience simulation completed. No email or SMS was sent."}
+    except ValueError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@app.post("/api/admin/campaigns/target-send", dependencies=[Depends(limit_campaign_run)])
+def send_admin_campaign_target(body: CampaignTargetSendRequest, operator: dict = Depends(require_campaign_operator)) -> dict:
+    if not body.confirm_send or body.confirmation_text != "SEND":
+        raise HTTPException(status_code=400, detail="Explicitly confirm live sending by entering SEND.")
+    try:
+        result = campaign_manager.run_live_target(body.target_type, body.target_id)
+        scope = current_scope()
+        write_audit("campaign.live_send_requested", str(operator.get("tenant_id") or (scope.tenant_id if scope else "local-demo")), details={"target_type": body.target_type, "target_id": body.target_id, "sent": result.get("summary", {}).get("sent", 0)})
+        return result
     except ValueError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except RuntimeError as error:

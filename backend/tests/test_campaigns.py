@@ -11,6 +11,7 @@ from starlette.requests import Request
 
 from app.campaigns import EmailCampaignManager
 from app.config import gmail_app_password_configuration_error, normalize_gmail_app_password
+from app.smtp_delivery import SMTPDeliveryUnknown
 from app.smtp_diagnostics import run_diagnostics
 
 
@@ -34,6 +35,9 @@ def settings(**overrides):
         "campaign_schedule_hours": 24,
         "campaign_abandoned_hours": 24,
         "campaign_inactive_days": 30,
+        "smtp_host": "", "smtp_port": 587, "smtp_username": "", "smtp_password": "",
+        "smtp_from_email": "", "smtp_from_name": "STREETLANE AI",
+        "smtp_use_tls": True, "smtp_use_ssl": False,
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -197,18 +201,55 @@ class CampaignTests(unittest.TestCase):
 
     def test_live_mode_uses_customer_address_only_when_explicitly_enabled(self):
         store = sample_store()
+        store.rows["customers"][0]["marketing_consent"] = True
         store.write_collection("marketing_consents", [{
             "user_id": "customer-cart", "channel": "email", "consented": True,
         }])
         manager = EmailCampaignManager(settings(
             gmail_address="sender@example.test", gmail_app_password="abcd efgh ijkl mnop",
-            campaign_test_mode=False,
+            campaign_test_mode=False, allow_live_campaigns=True,
         ), store)
         recipients = []
         manager._send_email = lambda recipient, _message: recipients.append(recipient)
 
         manager.run_campaign("abandoned_cart")
         self.assertEqual(recipients, ["cart-person@example.test"])
+
+    def test_live_campaign_requires_both_account_and_consent_record_to_be_true(self):
+        store = sample_store()
+        store.rows["customers"][0]["marketing_consent"] = False
+        store.write_collection("marketing_consents", [{
+            "user_id": "customer-cart", "channel": "email", "consented": True,
+        }])
+        manager = EmailCampaignManager(settings(
+            campaign_test_mode=False, allow_live_campaigns=True,
+        ), store)
+        manager._send_email = Mock()
+
+        result = manager.run_campaign("abandoned_cart")
+
+        manager._send_email.assert_not_called()
+        self.assertEqual(result["summary"]["skipped"], 1)
+
+    def test_ambiguous_smtp_outcome_is_logged_unknown_and_never_retried(self):
+        store = sample_store()
+        store.rows["customers"][0]["marketing_consent"] = True
+        store.write_collection("marketing_consents", [{
+            "user_id": "customer-cart", "channel": "email", "consented": True,
+        }])
+        manager = EmailCampaignManager(settings(
+            campaign_test_mode=False, allow_live_campaigns=True,
+            smtp_host="smtp.example.test", smtp_from_email="sender@example.test",
+        ), store)
+
+        with patch("app.campaigns.send_smtp_message", side_effect=SMTPDeliveryUnknown("safe unknown status")) as send:
+            first = manager.run_campaign("abandoned_cart")
+            second = manager.run_campaign("abandoned_cart")
+
+        self.assertEqual(first["summary"]["delivery_unknown"], 1)
+        self.assertEqual(first["send_log"][0]["status"], "delivery_unknown")
+        self.assertEqual(second["summary"]["already_sent"], 1)
+        self.assertEqual(send.call_count, 1)
 
     def test_live_campaign_skips_customer_without_explicit_email_consent(self):
         store = sample_store()
@@ -224,7 +265,7 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(result["summary"]["skipped"], 1)
         self.assertIn("consent is not recorded", result["send_log"][0]["detail"])
 
-    def test_outbound_email_is_hard_disabled_without_opening_smtp(self):
+    def test_test_email_delivery_uses_mocked_smtp_only_for_configured_test_recipient(self):
         manager = EmailCampaignManager(settings(
             gmail_address="sender@example.test", gmail_app_password="abcd efgh ijkl mnop",
         ), sample_store())
@@ -234,10 +275,9 @@ class CampaignTests(unittest.TestCase):
         message = {"subject": "Subject", "text": "Body", "html": "<p>Body</p>"}
 
         with patch("app.campaigns.smtplib.SMTP", return_value=smtp) as connect:
-            with self.assertRaisesRegex(RuntimeError, "disabled by system policy"):
-                manager._send_email("test-inbox@example.test", message)
-        connect.assert_not_called()
-        smtp.send_message.assert_not_called()
+            manager._send_email("test-inbox@example.test", message)
+        connect.assert_called_once_with("smtp.gmail.com", 587, timeout=10)
+        smtp.send_message.assert_called_once()
 
     def test_delivery_failure_reason_discloses_no_smtp_or_secret(self):
         manager = EmailCampaignManager(settings(), sample_store())
@@ -514,6 +554,26 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(result["sent"], 0)
         self.assertEqual(email_blocked.exception.status_code, 409)
         self.assertEqual(reset_result["removed"], 1)
+
+    def test_real_campaign_send_routes_require_explicit_send_confirmation(self):
+        from app import main
+
+        with self.assertRaises(HTTPException) as target_error:
+            main.send_admin_campaign_target(
+                main.CampaignTargetSendRequest(
+                    target_type="rule", target_id="abandoned_cart",
+                    confirm_send=False, confirmation_text="NOPE",
+                ), operator={},
+            )
+        self.assertEqual(target_error.exception.status_code, 400)
+
+        with self.assertRaises(HTTPException) as draft_error:
+            main.send_campaign_draft(
+                "draft-test",
+                main.CampaignDraftSendRequest(confirm_send=False, confirmation_text="NOPE"),
+                operator={},
+            )
+        self.assertEqual(draft_error.exception.status_code, 400)
 
     def test_admin_campaign_reset_endpoint_refuses_live_mode(self):
         from app import main

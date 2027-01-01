@@ -37,7 +37,7 @@ class Settings(BaseSettings):
     database_url: str = ""
     jwt_secret_key: str = ""
     shop_api_key: str = ""
-    jwt_access_token_minutes: int = Field(default=60, ge=5, le=1440)
+    jwt_access_token_minutes: int = Field(default=15, ge=5, le=1440)
     admin_email: str = ""
     admin_password: str = ""
     synthetic_demo_data: bool = True
@@ -75,6 +75,16 @@ class Settings(BaseSettings):
     amazon_marketplace: str = "www.amazon.in"
     flipkart_affiliate_id: str = ""
     flipkart_affiliate_token: str = ""
+    ollama_base_url: str = "http://localhost:11434"
+    ollama_model: str = ""
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_from_email: str = ""
+    smtp_from_name: str = "STREETLANE AI"
+    smtp_use_tls: bool = True
+    smtp_use_ssl: bool = False
     ebay_client_id: str = ""
     ebay_client_secret: str = ""
     ebay_marketplace_id: str = "EBAY_US"

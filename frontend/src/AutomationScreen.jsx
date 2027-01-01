@@ -1,3 +1,4 @@
+import { sessionFetch } from './api.js'
 import { useEffect, useState } from 'react'
 import { adminHeaders, discoverAdminAccess } from './adminApi.js'
 import DemoUnavailable from './DemoUnavailable.jsx'
@@ -12,7 +13,7 @@ export default function AutomationScreen() {
   useEffect(() => { discoverAdminAccess({ apiUrl }).then((access) => access && setToken(access)).catch(() => setError('Backend is not reachable.')) }, [])
   useEffect(() => {
     if (!token) return
-    fetch(`${apiUrl}/api/admin/campaigns`, { headers: adminHeaders(token) }).then(async (response) => { const result = await response.json().catch(() => ({})); if (!response.ok) throw new Error(result.detail || 'Automation settings could not be loaded.'); setData(result) }).catch((requestError) => setError(requestError.message))
+    sessionFetch(`${apiUrl}/api/admin/campaigns`, { headers: adminHeaders(token) }).then(async (response) => { const result = await response.json().catch(() => ({})); if (!response.ok) throw new Error(result.detail || 'Automation settings could not be loaded.'); setData(result) }).catch((requestError) => setError(requestError.message))
   }, [token])
   if (!token) return <DemoUnavailable title="Local demo automation unavailable" detail={error} />
 

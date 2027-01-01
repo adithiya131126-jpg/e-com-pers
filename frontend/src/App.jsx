@@ -12,39 +12,46 @@ import CsvUploadScreen from './CsvUploadScreen.jsx'
 import ProductDiscoveryScreen from './ProductDiscoveryScreen.jsx'
 import { useEffect, useState } from 'react'
 import { ADMIN_SESSION_KEY, signInAdmin, signOutAdmin, validateAdminSession } from './adminAuth.js'
+import AccountAccessScreen from './AccountAccessScreen.jsx'
+import UserAccountScreen from './UserAccountScreen.jsx'
+import AdminUsersScreen from './AdminUsersScreen.jsx'
+import AdminProductsScreen from './AdminProductsScreen.jsx'
 
 const navigation = [
-  { label: 'Product Discovery', href: '/', icon: 'PD' },
-  { label: 'Demo Overview', href: '/overview', icon: 'OV' },
-  { label: 'Shop Records', href: '/shops', icon: 'SH' },
-  { label: 'Customers', href: '/customers', icon: 'CU' },
-  { label: 'Customer Segmentation', href: '/segments', icon: 'SG' },
-  { label: 'AI Recommendations', href: '/recommendations', icon: 'AI' },
-  { label: 'Marketing Automation', href: '/automation', icon: 'MA' },
-  { label: 'Campaign Management', href: '/campaigns', icon: 'CM' },
-  { label: 'Campaign Activity', href: '/send-log', icon: 'DR' },
-  { label: 'Analytics & Reports', href: '/analytics', icon: 'AR' },
-  { label: 'API Integration', href: '/api-integration', icon: 'API' },
-  { label: 'App Information', href: '/settings', icon: 'ST' },
-  { label: 'Demo Data', href: '/import', icon: 'DD' },
+  { label: 'Dashboard', href: '/admin/dashboard', legacy: '/overview', icon: 'OV' },
+  { label: 'Users', href: '/admin/users', legacy: '/customers', icon: 'US' },
+  { label: 'Customers', href: '/admin/customers', legacy: '/customers', icon: 'CU' },
+  { label: 'Products', href: '/admin/products', legacy: '/import', icon: 'PD' },
+  { label: 'Recommendations', href: '/admin/recommendations', legacy: '/recommendations', icon: 'AI' },
+  { label: 'Analytics', href: '/admin/analytics', legacy: '/analytics', icon: 'AR' },
+  { label: 'Campaigns', href: '/admin/campaigns', legacy: '/campaigns', icon: 'CM' },
+  { label: 'Email activity', href: '/admin/emails', legacy: '/send-log', icon: 'EM' },
+  { label: 'Integrations', href: '/admin/integrations', legacy: '/settings', icon: 'IN' },
+  { label: 'Settings', href: '/admin/settings', legacy: '/api-integration', icon: 'ST' },
+  { label: 'Shops', href: '/admin/shops', legacy: '/shops', icon: 'SH' },
+  { label: 'Segmentation', href: '/admin/segments', legacy: '/segments', icon: 'SG' },
+  { label: 'Automation', href: '/admin/automation', legacy: '/automation', icon: 'MA' },
+  { label: 'Import data', href: '/admin/import', legacy: '/import', icon: 'DD' },
 ]
 
 const route = window.location.pathname.replace(/\/$/, '') || '/'
-const page = route === '/' || route === '/discover' ? <ProductDiscoveryScreen /> : route === '/shops' ? <ShopConnectionsScreen />
-  : route === '/customers' ? <CustomerProfileScreen />
-    : route === '/segments' ? <SegmentsScreen />
-      : route === '/recommendations' ? <RecommendationsScreen />
-        : route === '/automation' ? <AutomationScreen />
-          : route === '/campaigns' ? <CampaignsScreen />
-        : route === '/analytics' ? <OverviewScreen analytics />
-            : route === '/send-log' ? <SendLogScreen />
-              : route === '/api-integration' ? <ApiIntegrationScreen />
-                  : route === '/settings' ? <SettingsScreen />
-                    : route === '/import' ? <CsvUploadScreen />
-                  : route === '/overview' ? <OverviewScreen /> : <ProductDiscoveryScreen />
 
 export default function App() {
-const active = route
+  if (route === '/login') return <AccountAccessScreen mode="login" />
+  if (route === '/register') return <AccountAccessScreen mode="register" />
+  if (route === '/account') { window.location.replace('/user/dashboard'); return null }
+  if (route === '/user' || route.startsWith('/user/')) return <UserAccountScreen route={route} />
+  if (route === '/' || route === '/discover') return <ProductDiscoveryScreen />
+  const adminRoute = route.startsWith('/admin/') || route === '/admin' || ['/overview', '/shops', '/customers', '/segments', '/recommendations', '/automation', '/campaigns', '/analytics', '/send-log', '/api-integration', '/settings', '/import'].includes(route)
+  if (!adminRoute) return <ProductDiscoveryScreen />
+  const legacyToAdmin = { '/overview': '/admin/dashboard', '/shops': '/admin/shops', '/customers': '/admin/customers', '/segments': '/admin/segments', '/recommendations': '/admin/recommendations', '/automation': '/admin/automation', '/campaigns': '/admin/campaigns', '/analytics': '/admin/analytics', '/send-log': '/admin/emails', '/api-integration': '/admin/settings', '/settings': '/admin/integrations', '/import': '/admin/import' }
+  if (legacyToAdmin[route]) { window.location.replace(legacyToAdmin[route]); return null }
+  if (route === '/admin' || route === '/admin/login') {
+    if (route !== '/admin/login') { window.location.replace('/admin/login'); return null }
+  }
+  const pageRoute = route === '/admin/dashboard' ? 'dashboard' : route === '/admin/users' ? 'users' : route === '/admin/customers' ? 'customers' : route === '/admin/products' ? 'products' : route === '/admin/recommendations' ? 'recommendations' : route === '/admin/analytics' ? 'analytics' : route === '/admin/campaigns' ? 'campaigns' : route === '/admin/emails' ? 'emails' : route === '/admin/integrations' ? 'integrations' : route === '/admin/settings' ? 'settings' : route === '/admin/shops' ? 'shops' : route === '/admin/segments' ? 'segments' : route === '/admin/automation' ? 'automation' : route === '/admin/import' ? 'import' : 'dashboard'
+  const page = pageRoute === 'dashboard' ? <OverviewScreen /> : pageRoute === 'users' ? <AdminUsersScreen /> : pageRoute === 'customers' ? <CustomerProfileScreen /> : pageRoute === 'products' ? <AdminProductsScreen /> : pageRoute === 'import' ? <CsvUploadScreen /> : pageRoute === 'recommendations' ? <RecommendationsScreen /> : pageRoute === 'analytics' ? <OverviewScreen analytics /> : pageRoute === 'campaigns' ? <CampaignsScreen /> : pageRoute === 'emails' ? <SendLogScreen /> : pageRoute === 'integrations' ? <SettingsScreen /> : pageRoute === 'settings' ? <ApiIntegrationScreen /> : pageRoute === 'shops' ? <ShopConnectionsScreen /> : pageRoute === 'segments' ? <SegmentsScreen /> : <AutomationScreen />
+  const active = `/admin/${pageRoute}`
   const apiUrl = (import.meta.env.VITE_API_URL ?? '').replace(/\/$/, '')
   const [token, setToken] = useState(() => localStorage.getItem(ADMIN_SESSION_KEY) || '')
   const [user, setUser] = useState(null)
@@ -61,7 +68,8 @@ const active = route
       if (!active) return
       if (!account) { localStorage.removeItem(ADMIN_SESSION_KEY); setToken('') }
       setUser(account)
-    }).catch(() => { if (active) { localStorage.removeItem(ADMIN_SESSION_KEY); setToken(''); setUser(null) } })
+      if (account && window.location.pathname === '/admin/login') window.location.replace('/admin/dashboard')
+    }).catch(() => { if (active) { setError('The backend could not verify the saved admin session. Check the local backend and retry.'); setUser(null) } })
       .finally(() => { if (active) setChecking(false) })
     return () => { active = false }
   }, [])
@@ -71,7 +79,7 @@ const active = route
     try {
       const result = await signInAdmin({ apiUrl, email, password })
       localStorage.setItem(ADMIN_SESSION_KEY, result.access_token)
-      setToken(result.access_token); setUser(result.user); window.location.assign('/overview')
+      setToken(result.access_token); setUser(result.user); window.location.assign('/admin/dashboard')
     } catch (failure) { setError(failure.message) }
     finally { setBusy(false) }
   }
@@ -96,13 +104,13 @@ const active = route
   return <div className="saas-layout">
     <aside className="saas-sidebar">
       <a className="saas-brand" href="/" aria-label="STREETLANE AI home"><span className="saas-brand-mark">S</span><span>STREETLANE <small>PERSONALISATION CLOUD</small></span></a>
-      <p className="saas-nav-label">LOCAL DEMO</p>
+      <p className="saas-nav-label">ADMIN CONTROL ROOM</p>
       <nav className="saas-navigation" aria-label="Main navigation">
         {navigation.map((item) => <a key={item.href} href={item.href} className={active === item.href ? 'is-active' : ''} aria-current={active === item.href ? 'page' : undefined}>
           <span className="saas-nav-icon" aria-hidden="true">{item.icon}</span><span>{item.label}</span>
         </a>)}
       </nav>
-      <div className="saas-sidebar-footer"><span className="saas-status-dot" /> SYNTHETIC DATA <small>Local demo application</small></div>
+      <div className="saas-sidebar-footer"><span className="saas-status-dot" /> PRIVATE ADMIN AREA <small>Local STREETLANE workspace</small></div>
     </aside>
     <main className="saas-main"><header className="saas-topbar"><div><span>STREETLANE AI</span><b>/</b><strong>{navigation.find((item) => item.href === active)?.label || 'Overview'}</strong></div><div className="saas-top-actions"><span>{user.email}</span><button onClick={logout}>Log out</button></div></header><div className="saas-page">{page}</div></main>
   </div>

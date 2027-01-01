@@ -68,6 +68,29 @@ def _tfidf_vectors(texts: list[str]) -> list[list[float]]:
     return vectors
 
 
+def _optional_product_text(value: object) -> str:
+    """Return safe text for optional catalogue fields without changing source rows."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value)
+    return ""
+
+
+def _product_text(product: dict) -> str:
+    tags = product.get("tags")
+    if isinstance(tags, str):
+        normalized_tags = tags
+    elif isinstance(tags, (list, tuple)):
+        normalized_tags = " ".join(_optional_product_text(tag) for tag in tags)
+    else:
+        normalized_tags = ""
+    return " ".join(
+        _optional_product_text(product.get(key))
+        for key in ("name", "category", "subcategory")
+    ) + " " + normalized_tags
+
+
 def recommend_products(
     customer_id: str,
     products: list[dict],
@@ -143,13 +166,7 @@ def recommend_products(
         item_similarity_matrix.append(row)
 
     # Content similarity: TF-IDF on product text
-    text_rows = [
-        " ".join([
-            product.get("name", ""), product.get("category", ""),
-            product.get("subcategory", ""), " ".join(product.get("tags", [])),
-        ])
-        for product in products
-    ]
+    text_rows = [_product_text(product) for product in products]
     text_vectors = _tfidf_vectors(text_rows)
     content_similarity_matrix = []
     for i in range(len(products)):
@@ -218,8 +235,9 @@ def _reason(index, content_score, collaborative_score, products, content_similar
         related[index] = 0
         source_index = max(range(len(related)), key=lambda i: related[i])
         if related[source_index] > 0:
-            return f"Similar to {products[source_index]['name']}"
-        return f"Matches your {products[index]['category']} interest"
+            return f"Similar to {_optional_product_text(products[source_index].get('name'))}"
+        category = _optional_product_text(products[index].get("category")) or "product"
+        return f"Matches your {category} interest"
 
     related = [item_similarity[index][j] * user_vector[j] for j in range(len(products))]
     related[index] = 0

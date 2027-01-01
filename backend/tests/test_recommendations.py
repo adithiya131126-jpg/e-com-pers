@@ -5,11 +5,73 @@ from unittest.mock import patch
 from app.recommendations import (
     evaluate_recommendations,
     frequently_bought_together,
+    recommend_products,
     recency_weighted_event_strength,
 )
 
 
 class RecommendationTests(unittest.TestCase):
+    def test_recommendations_tolerate_null_category_and_optional_text(self):
+        products = [
+            {"id": "normal", "name": "Road shoe", "category": "Footwear", "subcategory": "Running", "tags": ["light"]},
+            {"id": "market-null-category", "name": "Trail shoe", "category": None, "subcategory": None, "tags": None},
+            {"id": "market-null-text", "name": None, "category": "Footwear", "subcategory": None, "tags": [None, "trail"]},
+        ]
+        events = [{"customer_id": "shopper", "product_id": "normal", "event_type": "view"}]
+
+        result = recommend_products("shopper", products, events, limit=3)
+
+        self.assertEqual({row["id"] for row in result}, {"normal", "market-null-category", "market-null-text"})
+        self.assertEqual(products[1]["category"], None)
+        self.assertTrue(all(isinstance(row.get("reason"), str) for row in result))
+
+    def test_recommendations_ignore_unexpected_optional_text_types(self):
+        products = [
+            {"id": "p1", "name": "Canvas bag", "category": {"label": "Bags"}, "subcategory": ["Travel"], "tags": {"tag": "canvas"}},
+            {"id": "p2", "name": 42, "category": "Bags", "subcategory": False, "tags": ["travel", 7, None]},
+        ]
+        events = [{"customer_id": "shopper", "product_id": "p1", "event_type": "view"}]
+
+        result = recommend_products("shopper", products, events, limit=2)
+
+        self.assertEqual(len(result), 2)
+        self.assertEqual({row["id"] for row in result}, {"p1", "p2"})
+
+    def test_recommendations_tolerate_empty_optional_text(self):
+        products = [
+            {"id": "p1", "name": "", "category": "", "subcategory": "", "tags": []},
+            {"id": "p2", "name": "Basic tee", "category": "Clothing", "subcategory": "", "tags": "cotton"},
+        ]
+
+        result = recommend_products("shopper", products, [], limit=2)
+
+        self.assertEqual({row["id"] for row in result}, {"p1", "p2"})
+
+    def test_normal_product_recommendation_order_is_preserved(self):
+        products = [
+            {"id": "shoe", "name": "Road shoe", "category": "Footwear", "subcategory": "Running", "tags": ["light"]},
+            {"id": "trail", "name": "Trail shoe", "category": "Footwear", "subcategory": "Trail", "tags": ["grip"]},
+            {"id": "mug", "name": "Coffee mug", "category": "Home", "subcategory": "Kitchen", "tags": ["ceramic"]},
+        ]
+        events = [{"customer_id": "shopper", "product_id": "shoe", "event_type": "view"}]
+
+        result = recommend_products("shopper", products, events, limit=3)
+
+        self.assertEqual([row["id"] for row in result], ["shoe", "trail", "mug"])
+
+    def test_mixed_marketplace_and_local_products_can_be_ranked_together(self):
+        products = [
+            {"id": "local-1", "name": "Canvas backpack", "category": "Bags", "subcategory": "Travel", "tags": ["canvas"]},
+            {"id": "Amazon:x2", "name": "Everyday backpack", "category": None, "subcategory": "Travel", "tags": ["canvas", None]},
+            {"id": "eBay:item-7", "name": "Running socks", "category": 17, "subcategory": "Accessories", "tags": "sport"},
+        ]
+        events = [{"customer_id": "shopper", "product_id": "local-1", "event_type": "view"}]
+
+        result = recommend_products("shopper", products, events, limit=3)
+
+        self.assertEqual(len(result), 3)
+        self.assertEqual({row["id"] for row in result}, {"local-1", "Amazon:x2", "eBay:item-7"})
+
     def test_recency_weighting_gives_recent_events_more_influence(self):
         now = datetime(2026, 12, 28, tzinfo=timezone.utc)
         recent = {"event_type": "view", "timestamp": now.isoformat()}

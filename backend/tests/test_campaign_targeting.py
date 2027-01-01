@@ -110,7 +110,7 @@ class CampaignTargetingTests(unittest.TestCase):
         manager = EmailCampaignManager(settings(campaign_test_mode=False), segment_store())
         manager._send_email = Mock()
 
-        with self.assertRaisesRegex(RuntimeError, "test mode must be enabled"):
+        with self.assertRaisesRegex(RuntimeError, "only when campaign test mode is enabled"):
             manager.run_target("segment", "No purchases yet")
         manager._send_email.assert_not_called()
 

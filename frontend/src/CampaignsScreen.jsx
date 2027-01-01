@@ -1,3 +1,4 @@
+import { sessionFetch } from './api.js'
 import { useEffect, useState } from 'react'
 import { adminHeaders, discoverAdminAccess, LOCAL_ADMIN_ACCESS } from './adminApi.js'
 import { fetchCampaignSegments, fetchCampaignSettings, previewCampaignTarget, runCampaignTarget } from './campaignApi.js'
@@ -41,6 +42,10 @@ export default function CampaignsScreen() {
   const [draftBusy, setDraftBusy] = useState(false)
   const [draftMessage, setDraftMessage] = useState('')
   const [editingDraftId, setEditingDraftId] = useState('')
+  const [generatingContent, setGeneratingContent] = useState(false)
+  const [liveDraftId, setLiveDraftId] = useState('')
+  const [liveConfirmation, setLiveConfirmation] = useState('')
+  const [liveSending, setLiveSending] = useState(false)
 
   useEffect(() => {
     let active = true
@@ -58,7 +63,7 @@ export default function CampaignsScreen() {
     Promise.all([
       fetchCampaignSettings({ apiUrl, accessToken }),
       fetchCampaignSegments({ apiUrl, accessToken }),
-      fetch(`${apiUrl}/api/admin/campaign-drafts`, { headers: adminHeaders(accessToken) }).then(async (response) => { const result = await response.json().catch(() => ({})); if (!response.ok) throw new Error(result.detail || 'Campaign drafts could not be loaded.'); return result }),
+      sessionFetch(`${apiUrl}/api/admin/campaign-drafts`, { headers: adminHeaders(accessToken) }).then(async (response) => { const result = await response.json().catch(() => ({})); if (!response.ok) throw new Error(result.detail || 'Campaign drafts could not be loaded.'); return result }),
     ]).then(([campaignConfig, segmentData, draftData]) => {
       if (!active) return
       setConfig(campaignConfig)
@@ -110,7 +115,7 @@ export default function CampaignsScreen() {
     setCampaignToggleBusy(campaign.id)
     setCampaignToggleError('')
     try {
-      const response = await fetch(`${apiUrl}/api/admin/campaigns/${encodeURIComponent(campaign.id)}/enabled`, {
+      const response = await sessionFetch(`${apiUrl}/api/admin/campaigns/${encodeURIComponent(campaign.id)}/enabled`, {
         method: 'PATCH',
         headers: adminHeaders(accessToken, { 'Content-Type': 'application/json' }),
         body: JSON.stringify({ enabled }),
@@ -132,11 +137,28 @@ export default function CampaignsScreen() {
   async function createDraft(event) {
     event.preventDefault(); setDraftBusy(true); setDraftMessage('')
     try {
-      const response = await fetch(`${apiUrl}/api/admin/campaign-drafts${editingDraftId ? `/${encodeURIComponent(editingDraftId)}` : ''}`, { method: editingDraftId ? 'PATCH' : 'POST', headers: adminHeaders(accessToken, { 'Content-Type': 'application/json' }), body: JSON.stringify({ ...draftForm, scheduled_at: draftForm.scheduled_at ? new Date(draftForm.scheduled_at).toISOString() : null }) })
+      const response = await sessionFetch(`${apiUrl}/api/admin/campaign-drafts${editingDraftId ? `/${encodeURIComponent(editingDraftId)}` : ''}`, { method: editingDraftId ? 'PATCH' : 'POST', headers: adminHeaders(accessToken, { 'Content-Type': 'application/json' }), body: JSON.stringify({ ...draftForm, scheduled_at: draftForm.scheduled_at ? new Date(draftForm.scheduled_at).toISOString() : null }) })
       const result = await response.json().catch(() => ({})); if (!response.ok) throw new Error(result.detail || 'Draft could not be saved.')
       setDrafts((current) => editingDraftId ? current.map((draft) => draft.id === result.id ? result : draft) : [result, ...current]); setEditingDraftId(''); setDraftForm({ name: '', subject: '', content: '', audience_segment: 'all', audience_source: 'synthetic_demo', scheduled_at: '' }); setDraftMessage('Draft saved. Delivery remains disabled.')
     } catch (error) { setDraftMessage(error.message || 'Draft could not be saved.') }
     finally { setDraftBusy(false) }
+  }
+
+  async function generateCampaignContent() {
+    const brief = [draftForm.name && `Campaign: ${draftForm.name}`, draftForm.subject && `Subject: ${draftForm.subject}`, draftForm.content && `Brief or current draft: ${draftForm.content}`].filter(Boolean).join('\n')
+    if (!brief.trim()) { setDraftMessage('Enter a campaign name or brief before requesting AI content.'); return }
+    setGeneratingContent(true); setDraftMessage('')
+    try {
+      const response = await sessionFetch(`${apiUrl}/api/admin/ai/generate`, {
+        method: 'POST', headers: adminHeaders(accessToken, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ task: 'campaign', text: brief }),
+      })
+      const result = await response.json().catch(() => ({}))
+      if (!response.ok) throw new Error(result.detail || 'Local AI campaign generation is unavailable.')
+      setDraftForm((current) => ({ ...current, content: result.text }))
+      setDraftMessage(`Draft generated with local Ollama model ${result.model}. Review it before saving or sending.`)
+    } catch (failure) { setDraftMessage(failure.message || 'Local AI campaign generation is unavailable.') }
+    finally { setGeneratingContent(false) }
   }
 
   function editDraft(draft) {
@@ -149,7 +171,7 @@ export default function CampaignsScreen() {
     if (!window.confirm(`Delete campaign draft “${draft.name}”? This cannot be undone.`)) return
     setDraftBusy(true); setDraftMessage('')
     try {
-      const response = await fetch(`${apiUrl}/api/admin/campaign-drafts/${encodeURIComponent(draft.id)}`, { method: 'DELETE', headers: adminHeaders(accessToken) })
+      const response = await sessionFetch(`${apiUrl}/api/admin/campaign-drafts/${encodeURIComponent(draft.id)}`, { method: 'DELETE', headers: adminHeaders(accessToken) })
       const result = await response.json().catch(() => ({})); if (!response.ok) throw new Error(result.detail || 'Draft could not be deleted.')
       setDrafts((current) => current.filter((item) => item.id !== draft.id))
       if (editingDraftId === draft.id) { setEditingDraftId(''); setDraftForm({ name: '', subject: '', content: '', audience_segment: 'all', audience_source: 'synthetic_demo', scheduled_at: '' }) }
@@ -161,12 +183,32 @@ export default function CampaignsScreen() {
   async function simulateDraft(draft) {
     setDraftBusy(true); setDraftMessage('')
     try {
-      const response = await fetch(`${apiUrl}/api/admin/campaign-drafts/${encodeURIComponent(draft.id)}/simulate`, { method: 'POST', headers: adminHeaders(accessToken) })
+      const response = await sessionFetch(`${apiUrl}/api/admin/campaign-drafts/${encodeURIComponent(draft.id)}/simulate`, { method: 'POST', headers: adminHeaders(accessToken) })
       const result = await response.json().catch(() => ({})); if (!response.ok) throw new Error(result.detail || 'Simulation failed.')
       setDrafts((current) => current.map((item) => item.id === draft.id ? { ...item, last_simulation: { matched_customers: result.matched_customers, sent: result.sent, simulated_at: result.simulated_at } } : item))
       setDraftMessage(`${result.matched_customers} customers matched · 0 sent · delivery disabled.`)
     } catch (error) { setDraftMessage(error.message || 'Simulation failed.') }
     finally { setDraftBusy(false) }
+  }
+
+  async function sendLiveDraft(event) {
+    event.preventDefault()
+    if (liveConfirmation !== 'SEND') return
+    const draft = drafts.find((item) => item.id === liveDraftId)
+    if (!draft) return
+    setLiveSending(true); setDraftMessage('')
+    try {
+      const response = await sessionFetch(`${apiUrl}/api/admin/campaign-drafts/${encodeURIComponent(draft.id)}/send`, {
+        method: 'POST',
+        headers: adminHeaders(accessToken, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ confirm_send: true, confirmation_text: 'SEND' }),
+      })
+      const result = await response.json().catch(() => ({}))
+      if (!response.ok) throw new Error(result.detail || 'Campaign could not be sent.')
+      setDraftMessage(`Campaign send finished: ${result.accepted} accepted, ${result.failed} failed, ${result.delivery_unknown} need delivery review. Recipient delivery is not confirmed.`)
+      setLiveDraftId(''); setLiveConfirmation(''); setRefreshCount((value) => value + 1)
+    } catch (failure) { setDraftMessage(failure.message || 'Campaign could not be sent.') }
+    finally { setLiveSending(false) }
   }
 
   const navigation = <>
@@ -179,21 +221,21 @@ export default function CampaignsScreen() {
   return <div className="admin-shell csv-shell">
     <header className="admin-header"><a className="admin-shop-name" href="/">PERSONALISE</a><div className="platform-header-actions">{navigation}</div></header>
     <main className="csv-content campaigns-content">
-      <div className="csv-title campaigns-page-title"><div><p className="admin-eyebrow">Marketing automation</p><h1>Campaigns</h1><p>Build and simulate an audience and personalized campaign preview. Delivery is disabled.</p></div>
-        <span className="campaign-mode-pill is-test">SIMULATION ONLY · DELIVERY OFF</span>
+      <div className="csv-title campaigns-page-title"><div><p className="admin-eyebrow">Marketing automation</p><h1>Campaigns</h1><p>Compose campaigns, review audience eligibility, and simulate safely. Live sending requires explicit backend configuration and confirmation.</p></div>
+        <span className={`campaign-mode-pill ${config?.delivery_enabled ? '' : 'is-test'}`}>{config?.delivery_enabled ? 'LIVE DELIVERY CONFIGURED' : 'SIMULATION ONLY · DELIVERY OFF'}</span>
       </div>
 
       {setupError && <p className="campaign-screen-error" role="alert">{setupError}</p>}
       {setupLoading && <div className="overview-loading" role="status">Loading campaign rules and segments…</div>}
       {config && <>
         <section className="campaign-safety-banner">
-          <strong>Campaign simulation only</strong>
-          <span>Audience matching and personalized previews use current workspace data. Email and SMS delivery, test sends, and scheduled sends are disabled.</span>
+          <strong>{config.delivery_enabled ? 'Live delivery is enabled by backend configuration' : 'Campaign simulation is active'}</strong>
+          <span>{config.delivery_enabled ? 'Live send requires a workspace audience, recorded email consent, and confirmation. Synthetic audiences are never eligible.' : 'Audience previews and simulation are available. Live sending requires SMTP, CAMPAIGN_TEST_MODE=false, and ALLOW_LIVE_CAMPAIGNS=true.'}</span>
         </section>
 
         <section className="campaign-target-panel" aria-labelledby="campaign-automation-heading">
           <div className="campaign-target-head"><div><p className="admin-eyebrow">Tenant automation</p><h2 id="campaign-automation-heading">Scheduled campaigns</h2></div></div>
-          <p className="campaign-automation-note">Campaigns remain drafts or simulations. Delivery is disabled, including scheduled runs.</p>
+          <p className="campaign-automation-note">Scheduled campaigns remain simulations. Live sending is a separate, manually confirmed draft action.</p>
           <div className="campaign-automation-list">{(config.campaigns || []).map((campaign) => <div className="campaign-automation-row" key={campaign.id}>
             <div><strong>{campaign.name}</strong><span>{campaign.enabled ? 'Simulation schedule listed · no delivery' : 'Draft · delivery disabled'}</span></div>
             <button className="overview-refresh" onClick={() => campaign.enabled && setCampaignEnabled(campaign, false)} disabled={!campaign.enabled || campaignToggleBusy === campaign.id} aria-pressed={Boolean(campaign.enabled)}>{campaignToggleBusy === campaign.id ? 'Saving…' : campaign.enabled ? 'Pause simulation schedule' : 'Draft · delivery off'}</button>
@@ -211,10 +253,12 @@ export default function CampaignsScreen() {
             <label>Audience<select value={draftForm.audience_segment} onChange={(event) => setDraftForm((current) => ({ ...current, audience_segment: event.target.value }))}><option value="all">All {draftForm.audience_source === 'synthetic_demo' ? 'demo' : 'workspace'} customers</option>{(draftForm.audience_source === 'synthetic_demo' ? ['high_value', 'regular', 'new', 'inactive', 'at_risk'] : segments.map((segment) => segment.name)).map((name) => <option key={name} value={name}>{name}</option>)}</select></label>
             <label>Simulation schedule (optional)<input type="datetime-local" value={draftForm.scheduled_at} onChange={(event) => setDraftForm((current) => ({ ...current, scheduled_at: event.target.value }))} /></label>
             <label className="campaign-draft-content">Personalized content<textarea value={draftForm.content} onChange={(event) => setDraftForm((current) => ({ ...current, content: event.target.value }))} required maxLength={5000} placeholder="Write the draft content. No message will be delivered." /></label>
+            <button className="overview-refresh" type="button" onClick={generateCampaignContent} disabled={generatingContent || draftBusy}>{generatingContent ? 'Generating with local Ollama…' : 'Generate draft with local AI'}</button>
             <button className="campaign-run-button" disabled={draftBusy}>{draftBusy ? 'Working…' : editingDraftId ? 'Update draft' : 'Save draft'}</button>
           </form>
           {draftMessage && <p className="campaign-screen-error" role="status">{draftMessage}</p>}
-          {drafts.length > 0 && <div className="campaign-draft-list">{drafts.map((draft) => <article key={draft.id}><div><strong>{draft.name}</strong><span>{draft.audience_source === 'synthetic_demo' ? 'Synthetic demo' : 'Workspace'} · {draft.audience_segment} · {draft.scheduled_at ? `simulation schedule ${new Date(draft.scheduled_at).toLocaleString()}` : 'unscheduled draft'} · {draft.status || 'draft'}</span><p>{draft.subject}</p>{draft.last_simulation && <small>Last simulation: {draft.last_simulation.matched_customers} matched · {draft.last_simulation.sent} sent · {new Date(draft.last_simulation.simulated_at).toLocaleString()}</small>}</div><button className="overview-refresh" disabled={draftBusy} onClick={() => editDraft(draft)}>Edit</button><button className="overview-refresh" disabled={draftBusy} onClick={() => simulateDraft(draft)}>Simulate audience</button><button className="saas-link-button" disabled={draftBusy} onClick={() => deleteDraft(draft)}>Delete</button></article>)}</div>}
+          {drafts.length > 0 && <div className="campaign-draft-list">{drafts.map((draft) => <article key={draft.id}><div><strong>{draft.name}</strong><span>{draft.audience_source === 'synthetic_demo' ? 'Synthetic demo' : 'Workspace'} · {draft.audience_segment} · {draft.scheduled_at ? `simulation schedule ${new Date(draft.scheduled_at).toLocaleString()}` : 'unscheduled draft'} · {draft.status || 'draft'}</span><p>{draft.subject}</p>{draft.last_simulation && <small>Last simulation: {draft.last_simulation.matched_customers} matched · {draft.last_simulation.sent} sent · {new Date(draft.last_simulation.simulated_at).toLocaleString()}</small>}</div><button className="overview-refresh" disabled={draftBusy || liveSending} onClick={() => editDraft(draft)}>Edit</button><button className="overview-refresh" disabled={draftBusy || liveSending} onClick={() => simulateDraft(draft)}>Simulate audience</button>{config.delivery_enabled && draft.audience_source === 'workspace' && <button className="campaign-confirm-button" disabled={draftBusy || liveSending} onClick={() => { setLiveDraftId(draft.id); setLiveConfirmation('') }}>Send to consented users</button>}<button className="saas-link-button" disabled={draftBusy || liveSending} onClick={() => deleteDraft(draft)}>Delete</button></article>)}</div>}
+          {liveDraftId && <form className="campaign-confirm-panel" onSubmit={sendLiveDraft}><div><p className="admin-eyebrow">Confirmed live delivery</p><h3>Send this campaign to eligible workspace users?</h3><p>The backend selects only enabled STREETLANE customer accounts with recorded email marketing consent. Synthetic audiences and previously sent recipients are excluded. Some SMTP failures may need manual review.</p><label>Type SEND to authorize delivery<input value={liveConfirmation} onChange={(event) => setLiveConfirmation(event.target.value)} autoComplete="off" required /></label></div><div className="campaign-confirm-actions"><button type="button" className="campaign-cancel-button" onClick={() => { setLiveDraftId(''); setLiveConfirmation('') }}>Cancel</button><button className="campaign-confirm-button" disabled={liveConfirmation !== 'SEND' || liveSending}>{liveSending ? 'Sending…' : 'Send campaign now'}</button></div></form>}
         </section>
 
         <section className="campaign-target-panel" aria-labelledby="campaign-target-heading">

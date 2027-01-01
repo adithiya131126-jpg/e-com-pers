@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { signInAdmin } from './adminAuth.js'
+import { signInAdmin, validateAdminSession } from './adminAuth.js'
 
 test('admin sign in posts credentials only to backend and returns a token', async () => {
   let request
@@ -79,4 +79,17 @@ test('missing admin account message is shown clearly', async () => {
     }),
     /Workspace owner account not found/,
   )
+})
+
+test('admin session validation distinguishes expiry from temporary backend failure', async () => {
+  const expired = await validateAdminSession({
+    apiUrl: '', token: 'test-token',
+    fetchImpl: async () => ({ ok: false, status: 401 }),
+  })
+  assert.equal(expired, null)
+
+  await assert.rejects(validateAdminSession({
+    apiUrl: '', token: 'test-token',
+    fetchImpl: async () => ({ ok: false, status: 503 }),
+  }), /could not be verified/)
 })

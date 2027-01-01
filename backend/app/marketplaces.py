@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError, as_completed
 from dataclasses import dataclass
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 
@@ -109,7 +109,7 @@ def _product_key(name: str, brand: str | None) -> str:
     return hashlib.sha256(normalized.encode()).hexdigest()[:20]
 
 
-def normalize_product(*, provider: str, provider_id, name, brand=None, category=None, image_url=None, price=None, currency=None, rating=None, rating_count=None, url=None, availability=None) -> dict | None:
+def normalize_product(*, provider: str, provider_id, name, brand=None, category=None, description=None, image_url=None, price=None, currency=None, rating=None, rating_count=None, url=None, availability=None) -> dict | None:
     if not isinstance(name, str) or not name.strip() or not provider_id:
         return None
     numeric_price = None
@@ -134,7 +134,7 @@ def normalize_product(*, provider: str, provider_id, name, brand=None, category=
         numeric_count = None
     image = _https_url(image_url, _IMAGE_HOSTS)
     product_url = _https_url(url, (*_AMAZON_MARKETPLACES, "amazon.com", "amazon.ca", "amazon.com.mx", "amazon.com.br", "amazon.co.uk", "amazon.de", "amazon.fr", "amazon.it", "amazon.es", "amazon.nl", "amazon.be", "amazon.in", "amazon.co.jp", "amazon.sg", "amazon.com.au", "ebay.com", "ebay.co.uk", "ebay.de", "ebay.com.au", "ebay.ca", "ebay.in", "flipkart.com", "myshopify.com"))
-    return {"id": f"{provider}:{provider_id}", "provider_id": str(provider_id), "name": name.strip()[:300], "brand": brand.strip()[:120] if isinstance(brand, str) and brand.strip() else None, "category": category.strip()[:160] if isinstance(category, str) and category.strip() else None, "image_url": image, "price": numeric_price, "currency": currency, "rating": numeric_rating, "rating_count": numeric_count, "seller_url": product_url, "availability": str(availability)[:100] if availability is not None else None, "marketplace": provider, "source_type": "external_marketplace", "duplicate_group_id": _product_key(name, brand), "data_label": "Provider listing; values reflect provider response."}
+    return {"id": f"{provider}:{provider_id}", "provider_id": str(provider_id), "name": name.strip()[:300], "brand": brand.strip()[:120] if isinstance(brand, str) and brand.strip() else None, "category": category.strip()[:160] if isinstance(category, str) and category.strip() else None, "description": description.strip()[:4000] if isinstance(description, str) and description.strip() else None, "image_url": image, "price": numeric_price, "currency": currency, "rating": numeric_rating, "rating_count": numeric_count, "seller_url": product_url, "availability": str(availability)[:100] if availability is not None else None, "marketplace": provider, "source_type": "external_marketplace", "duplicate_group_id": _product_key(name, brand), "data_label": "Provider listing; values reflect provider response."}
 
 
 @dataclass(frozen=True)
@@ -246,6 +246,7 @@ class FlipkartAffiliateAdapter(MarketplaceAdapter):
     def __init__(self, affiliate_id="", affiliate_token="", requester=_http_json):
         super().__init__(requester)
         self.affiliate_id, self.affiliate_token = affiliate_id.strip(), affiliate_token.strip()
+        self._feature_cache = {}
 
     @property
     def configured(self):
@@ -255,19 +256,129 @@ class FlipkartAffiliateAdapter(MarketplaceAdapter):
         if not self.configured:
             return []
         url = "https://affiliate-api.flipkart.net/affiliate/1.0/search.json?" + urlencode({"query": query, "resultCount": 10})
-        body = self.request(url, headers={"Fk-Affiliate-Id": self.affiliate_id, "Fk-Affiliate-Token": self.affiliate_token, "Accept": "application/json"})
+        return self._normalize_page(self.request(url, headers=self._headers()))
+
+    def product_details(self, product_id: str) -> list[dict]:
+        if not self.configured:
+            return []
+        url = "https://affiliate-api.flipkart.net/affiliate/1.0/product.json?" + urlencode({"id": product_id})
+        body = self._cached_json(f"product:{product_id}", url)
+        if body.get("productBaseInfoV1") or body.get("productBaseInfo"):
+            body = {"productInfoList": [body]}
+        return self._normalize_page(body)
+
+    def _normalize_page(self, body, fallback_category=None):
         result = []
         for record in body.get("productInfoList") or []:
-            product = record.get("productBaseInfoV1") or {}
+            product = record.get("productBaseInfoV1") or record.get("productBaseInfo") or {}
+            attributes = product.get("productAttributes") or product
             identifier = product.get("productIdentifier") or {}
-            prices = product.get("flipkartSpecialPrice") or product.get("flipkartSellingPrice") or product.get("maximumRetailPrice") or {}
-            images = product.get("imageUrls") or {}
-            paths = ((product.get("categoryPaths") or {}).get("categoryPath") or [])
-            category = paths[-1].get("title") if paths and isinstance(paths[-1], dict) else None
-            normalized = normalize_product(provider=self.provider, provider_id=identifier.get("productId"), name=product.get("title"), brand=product.get("productBrand"), category=category, image_url=images.get("400x400") or images.get("200x200"), price=prices.get("amount"), currency=prices.get("currency"), url=product.get("productUrl"), availability=product.get("inStock"))
+            prices = (attributes.get("flipkartSpecialPrice") or attributes.get("sellingPrice")
+                      or attributes.get("flipkartSellingPrice") or attributes.get("maximumRetailPrice") or {})
+            images = attributes.get("imageUrls") or {}
+            paths = (identifier.get("categoryPaths") or attributes.get("categoryPaths") or {}).get("categoryPath") or []
+            leaf = paths[-1] if paths else None
+            if isinstance(leaf, list):
+                leaf = leaf[-1] if leaf else None
+            category = leaf.get("title") if isinstance(leaf, dict) else fallback_category
+            normalized = normalize_product(
+                provider=self.provider,
+                provider_id=product.get("productId") or identifier.get("productId"),
+                name=attributes.get("title") or product.get("title"),
+                brand=attributes.get("productBrand") or product.get("productBrand"),
+                category=category,
+                description=attributes.get("productDescription") or product.get("productDescription"),
+                image_url=images.get("800x800") or images.get("400x400") or images.get("200x200") or attributes.get("imageUrl"),
+                price=prices.get("amount") if isinstance(prices, dict) else prices,
+                currency=prices.get("currency") if isinstance(prices, dict) else "INR",
+                url=attributes.get("productUrl") or product.get("productUrl"),
+                availability=attributes.get("inStock") if "inStock" in attributes else product.get("inStock"),
+            )
             if normalized:
+                # Flipkart product URLs often carry the affiliate ID as an
+                # `affid` query parameter. Keep credentials out of API results.
+                parts = urlsplit(normalized.get("seller_url") or "")
+                if parts.query:
+                    safe_query = urlencode([(key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True)
+                                            if key.casefold() != "affid"])
+                    normalized["seller_url"] = urlunsplit((parts.scheme, parts.netloc, parts.path, safe_query, parts.fragment))
                 result.append(normalized)
         return result
+
+    def _headers(self):
+        return {"Fk-Affiliate-Id": self.affiliate_id, "Fk-Affiliate-Token": self.affiliate_token, "Accept": "application/json"}
+
+    def _cached_json(self, key, url):
+        cached = self._feature_cache.get(key)
+        now = time.monotonic()
+        if cached and cached[0] > now:
+            return cached[1]
+        body = self.request(url, headers=self._headers())
+        self._feature_cache[key] = (now + 180, body)
+        return body
+
+    def feed_categories(self):
+        if not self.configured:
+            return []
+        body = self._cached_json("categories", f"https://affiliate-api.flipkart.net/affiliate/api/{self.affiliate_id}.json")
+        listings = body.get("apiListings") or (body.get("apiGroups") or {}).get("affiliate", {}).get("apiListings") or {}
+        categories = []
+        def walk(node):
+            if isinstance(node, dict):
+                name = node.get("resourceName") or node.get("name") or node.get("title")
+                variants = node.get("availableVariants") or {}
+                selected = variants.get("v1.1.0") or variants.get("v0.1.0") or {}
+                if isinstance(selected, dict):
+                    name = name or selected.get("resourceName")
+                url = selected.get("get") if isinstance(selected, dict) else selected
+                url = url or node.get("url") or node.get("get")
+                if isinstance(url, str) and url.startswith("https://affiliate-api.flipkart.net/"):
+                    categories.append({"name": str(name or "Category")[:160], "url": url})
+                for value in node.values():
+                    walk(value)
+            elif isinstance(node, list):
+                for value in node:
+                    walk(value)
+        walk(listings)
+        seen, result = set(), []
+        for row in categories:
+            if row["url"] not in seen:
+                seen.add(row["url"]); result.append(row)
+        return result[:300]
+
+    def feed_products(self, category: str, limit: int = 100):
+        if not self.configured:
+            return []
+        category = category.strip().casefold()
+        feed = next((row for row in self.feed_categories() if row["name"].casefold() == category), None)
+        if feed is None:
+            raise ProviderError("category_not_found")
+        result, next_url = [], feed["url"]
+        for _ in range(MAX_PROVIDER_PAGES):
+            if not next_url.startswith("https://affiliate-api.flipkart.net/"):
+                raise ProviderError("invalid_feed_url")
+            page = self._cached_json(f"feed:{category}:{next_url}", next_url)
+            result.extend(self._normalize_page(page, feed["name"]))
+            if len(result) >= limit:
+                return result[:limit]
+            next_url = page.get("nextUrl") or ""
+            if not next_url:
+                break
+        return result[:limit]
+
+    def offers(self, deals_today: bool = False):
+        if not self.configured:
+            return []
+        key = "dotd" if deals_today else "offers"
+        endpoint = "dotd" if deals_today else "all"
+        body = self._cached_json(key, f"https://affiliate-api.flipkart.net/affiliate/offers/v1/{endpoint}/json")
+        rows = body.get("dotdList" if deals_today else "allOffersList") or []
+        offers = []
+        for row in rows[:500]:
+            images = row.get("imageUrls") or []
+            image = next((item.get("url") for resolution in ("default", "high", "mid", "low") for item in images if item.get("resolutionType") == resolution), None)
+            offers.append({"title": str(row.get("title") or "Offer title unavailable")[:300], "description": str(row.get("description") or "")[:2000], "category": row.get("category"), "url": _https_url(row.get("url"), ("flipkart.com", "dl.flipkart.com")), "image_url": _https_url(image, _IMAGE_HOSTS), "availability": row.get("availability"), "start_time": row.get("startTime"), "end_time": row.get("endTime")})
+        return offers
 
 
 class EbayBrowseAdapter(MarketplaceAdapter):

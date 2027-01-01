@@ -41,23 +41,9 @@ try {
   console.log(`Products: ${await productCards.count()} demo product cards visible without login`)
 
   await page.goto(`${baseURL}/customers`, { waitUntil: 'domcontentloaded' })
-  await page.waitForFunction(() => document.querySelector('.customer-select-controls select')
-    || document.querySelector('.customer-empty-directory') || document.querySelector('.customer-inline-error'))
-  const customerSelect = page.getByLabel('Select customer')
-  if (await customerSelect.count()) {
-    const options = await customerSelect.locator('option').count()
-    if (options > 1) {
-      await customerSelect.selectOption({ index: 1 })
-      await page.locator('.customer-profile-card').waitFor({ state: 'visible' })
-      console.log('Customers: synthetic customer profile loaded without login')
-    } else {
-      console.log('Customers: page opened; no selectable demo profile is currently loaded')
-    }
-  } else {
-    const empty = await page.locator('.customer-empty-directory').count()
-    assert(empty > 0, 'Customer page has neither a list nor an empty state')
-    console.log('Customers: page opened with its empty state')
-  }
+  await page.getByRole('heading', { name: 'Welcome back.' }).waitFor({ state: 'visible' })
+  assert.equal(new URL(page.url()).pathname, '/admin/customers')
+  console.log('Customers: management route correctly requires admin sign-in')
 
   assert.deepEqual(failures, [], failures.join('\n'))
   console.log(`PASS: ${routes.length} routes loaded without login; no API or browser errors.`)

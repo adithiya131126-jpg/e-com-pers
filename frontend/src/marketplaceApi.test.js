@@ -15,6 +15,19 @@ test('loads non-secret provider readiness from the public status endpoint', asyn
   assert.equal(rows[0].status, 'credentials_missing')
 })
 
+test('reports missing Flipkart credentials without revealing credential values', async () => {
+  const rows = await loadProviderStatuses({
+    fetchImpl: async () => ({
+      ok: true,
+      json: async () => ({ providers: [{ provider: 'Flipkart', configured: false, status: 'credentials_missing', detail: 'Set server-side Affiliate credentials.' }] }),
+    }),
+  })
+  assert.equal(rows[0].provider, 'Flipkart')
+  assert.equal(rows[0].configured, false)
+  assert.equal(providerStatusLabel(rows[0].status), 'Credentials missing')
+  assert.equal(JSON.stringify(rows).includes('token-test'), false)
+})
+
 test('connection test sends only a fixed safe POST and returns provider state', async () => {
   let request
   const result = await testProviderConnection('eBay', {
@@ -38,4 +51,13 @@ test('provider errors and missing credentials have clear labels', () => {
 
 test('provider status network errors do not expose request data', async () => {
   await assert.rejects(loadProviderStatuses({ fetchImpl: async () => { throw new Error('transport') } }), /backend could not be reached/)
+})
+
+test('Flipkart provider API errors return only the backend safe detail', async () => {
+  await assert.rejects(
+    testProviderConnection('Flipkart', {
+      fetchImpl: async () => ({ ok: false, json: async () => ({ detail: 'Flipkart API returned HTTP 403. Provider response details were withheld.' }) }),
+    }),
+    /Provider response details were withheld/,
+  )
 })

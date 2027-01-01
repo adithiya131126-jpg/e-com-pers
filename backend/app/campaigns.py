@@ -5,6 +5,7 @@ import logging
 import re
 import smtplib
 import threading
+from email.message import EmailMessage
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -13,6 +14,7 @@ from app.config import gmail_app_password_configuration_error, normalize_gmail_a
 from app.recommendations import recommend_products
 from app.secure_links import sign_link
 from app.tenancy import current_scope
+from app.smtp_delivery import SMTPDeliveryUnknown, send_message as send_smtp_message, smtp_status
 
 
 logger = logging.getLogger(__name__)
@@ -65,11 +67,13 @@ class EmailCampaignManager:
         self._run_lock = threading.Lock()
 
     def overview(self) -> dict:
+        email_configured = smtp_status(self.settings)["configured"]
+        delivery_enabled = bool(email_configured and getattr(self.settings, "allow_live_campaigns", False) and not self.settings.campaign_test_mode)
         return {
             "test_mode": self.settings.campaign_test_mode,
             "test_email": self.settings.test_email,
-            "email_configured": False,
-            "delivery_enabled": False,
+            "email_configured": email_configured,
+            "delivery_enabled": delivery_enabled,
             "schedule_hours": self.settings.campaign_schedule_hours,
             "send_log": self.send_log(50),
             "campaigns": [
@@ -159,8 +163,8 @@ class EmailCampaignManager:
                 "campaign_name": campaign_name,
                 "test_mode": self.settings.campaign_test_mode,
                 "test_email": self.settings.test_email.strip(),
-                "email_configured": False,
-                "delivery_enabled": False,
+                "email_configured": smtp_status(self.settings)["configured"],
+                "delivery_enabled": bool(smtp_status(self.settings)["configured"] and getattr(self.settings, "allow_live_campaigns", False) and not self.settings.campaign_test_mode),
                 "candidate_count": len(candidates),
                 "already_sent_count": already_sent_count,
                 "eligible_count": max(0, len(candidates) - already_sent_count),
@@ -224,10 +228,23 @@ class EmailCampaignManager:
 
     def run_target(self, target_type: str, target_id: str) -> dict:
         if not self.settings.campaign_test_mode:
-            raise RuntimeError("Campaign test mode must be enabled. This screen sends only to TEST_EMAIL.")
+            raise RuntimeError("Target simulation is available only when campaign test mode is enabled.")
         with self._run_lock:
             campaign_id, campaign_name, candidates, _note = self._target(target_type, target_id)
             return self._run_candidates(campaign_id, campaign_name, candidates)
+
+    def run_live_target(self, target_type: str, target_id: str) -> dict:
+        if self.settings.campaign_test_mode or not getattr(self.settings, "allow_live_campaigns", False):
+            raise RuntimeError("Live campaign sending is disabled. Set CAMPAIGN_TEST_MODE=false and ALLOW_LIVE_CAMPAIGNS=true after configuring SMTP.")
+        if not smtp_status(self.settings)["configured"]:
+            raise RuntimeError("SMTP is not configured; live campaign sending is blocked.")
+        with self._run_lock:
+            campaign_id, campaign_name, candidates, note = self._target(target_type, target_id)
+            eligible_users = {str(row.get("id")) for row in self.store.read_collection("users") if row.get("role") == "customer" and not row.get("disabled_at")}
+            candidates = [candidate for candidate in candidates if str(candidate.get("customer", {}).get("id")) in eligible_users]
+            result = self._run_candidates(campaign_id, campaign_name, candidates)
+            result["data_note"] = note
+            return result
 
     def _target(self, target_type: str, target_id: str) -> tuple[str, str, list[dict], str]:
         customers = self._customer_rows()
@@ -291,14 +308,11 @@ class EmailCampaignManager:
             (entry.get("campaign_id"), entry.get("customer_id")): entry.get("status")
             for entry in log if entry.get("status") in {"sent", "sending", "delivery_unknown"}
         }
-        can_send = bool(
-            self.settings.gmail_address.strip()
-            and not gmail_app_password_configuration_error(self.settings.gmail_app_password)
-        )
-        if self.settings.campaign_test_mode:
-            can_send = can_send and bool(self.settings.test_email.strip())
+        legacy_gmail_configured = bool(self.settings.gmail_address.strip() and not gmail_app_password_configuration_error(self.settings.gmail_app_password))
+        email_configured = bool(smtp_status(self.settings)["configured"] or legacy_gmail_configured)
+        can_send = email_configured and bool(self.settings.test_email.strip()) if self.settings.campaign_test_mode else email_configured and bool(getattr(self.settings, "allow_live_campaigns", False))
         consents = self.store.read_collection("marketing_consents")
-        counts = {"sent": 0, "preview": 0, "skipped": 0, "already_sent": 0, "failed": 0, "capped": 0}
+        counts = {"sent": 0, "preview": 0, "skipped": 0, "already_sent": 0, "failed": 0, "delivery_unknown": 0, "capped": 0}
         previews = []
         run_limit = TEST_MODE_RUN_LIMIT if self.settings.campaign_test_mode else None
         eligible_keys = {
@@ -344,10 +358,13 @@ class EmailCampaignManager:
             if scheduled_run_id:
                 entry["scheduled_run_id"] = scheduled_run_id
 
-            if not self.settings.campaign_test_mode and not any(
+            consent_recorded = any(
                 consent.get("consented") is True and consent.get("channel") == "email"
                 and (consent.get("user_id") or consent.get("customer_id")) == customer_id
                 for consent in consents
+            )
+            if not self.settings.campaign_test_mode and (
+                not consent_recorded or candidate["customer"].get("marketing_consent") is not True
             ):
                 entry["status"] = "skipped"
                 entry["detail"] = "Email marketing consent is not recorded."
@@ -387,12 +404,16 @@ class EmailCampaignManager:
             try:
                 self._send_email(recipient, message)
                 entry["status"] = "sent"
-                entry["detail"] = "Delivered to the configured recipient."
+                entry["detail"] = "SMTP accepted the message; recipient delivery is not confirmed."
                 counts["sent"] += 1
             except Exception as error:
-                entry["status"] = "failed"
+                entry["status"] = "delivery_unknown" if isinstance(error, (SMTPDeliveryUnknown, smtplib.SMTPServerDisconnected, TimeoutError, ConnectionError)) else "failed"
                 entry["detail"] = self._delivery_error(error)
-                counts["failed"] += 1
+                if entry["status"] == "delivery_unknown":
+                    entry["detail"] = "SMTP connection ended before acceptance could be confirmed. Review provider logs before any retry."
+                    counts["delivery_unknown"] += 1
+                else:
+                    counts["failed"] += 1
             self.store.write_collection("campaign_logs", log)
 
         if counts["preview"] or counts["skipped"]:
@@ -400,8 +421,8 @@ class EmailCampaignManager:
         return {
             "campaign_id": campaign_id, "campaign_name": campaign_name,
             "test_mode": self.settings.campaign_test_mode,
-            "email_configured": False,
-            "delivery_enabled": False,
+            "email_configured": email_configured,
+            "delivery_enabled": bool(email_configured and getattr(self.settings, "allow_live_campaigns", False) and not self.settings.campaign_test_mode),
             "candidate_count": len(candidates), "summary": counts,
             "previews": previews, "send_log": log[-50:][::-1],
         }
@@ -654,10 +675,33 @@ class EmailCampaignManager:
         }
 
     def _send_email(self, recipient: str, message: dict) -> None:
-        raise EmailDeliveryDisabled("Outbound email is disabled by system policy.")
+        if self.settings.campaign_test_mode:
+            if not self.settings.test_email.strip() or recipient.casefold() != self.settings.test_email.strip().casefold():
+                raise EmailDeliveryDisabled("Test mode permits sending only to TEST_EMAIL.")
+        elif not getattr(self.settings, "allow_live_campaigns", False):
+            raise EmailDeliveryDisabled("Live SMTP campaign delivery is disabled by configuration.")
+        if smtp_status(self.settings)["configured"]:
+            send_smtp_message(self.settings, recipient, message["subject"], message["text"], message.get("html"))
+            return
+        if self.settings.gmail_address.strip() and not gmail_app_password_configuration_error(self.settings.gmail_app_password):
+            with smtplib.SMTP("smtp.gmail.com", 587, timeout=10) as client:
+                client.ehlo()
+                client.starttls()
+                client.ehlo()
+                client.login(self.settings.gmail_address.strip(), normalize_gmail_app_password(self.settings.gmail_app_password))
+                mail = EmailMessage()
+                mail["From"] = self.settings.gmail_address.strip()
+                mail["To"] = recipient
+                mail["Subject"] = message["subject"]
+                mail.set_content(message["text"])
+                if message.get("html"):
+                    mail.add_alternative(message["html"], subtype="html")
+                client.send_message(mail)
+            return
+        raise EmailDeliveryDisabled("SMTP is not configured.")
 
     def _preview_reason(self, recipient: str) -> str:
-        return "Simulation only: outbound email and SMS delivery are disabled."
+        return "Simulation only: SMTP is not configured or live campaign sending is disabled."
 
     def _delivery_error(self, error: Exception) -> str:
         if isinstance(error, EmailDeliveryDisabled):
